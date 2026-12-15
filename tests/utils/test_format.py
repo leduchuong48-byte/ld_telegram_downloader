@@ -128,7 +128,10 @@ class FormatTestCase(unittest.TestCase):
             ("https://t.me/", Link(group_id=None)),
             ("https://t.me/username/1234", Link(group_id="username", post_id=1234)),
             ("https://t.me/username", Link(group_id="username")),
-            ("https://t.me/c/213213/91011", Link(group_id=-100213213, post_id=91011)),
+            (
+                "https://t.me/c/213213/91011",
+                Link(group_id=-1000000213213, post_id=91011),
+            ),
             (
                 "https://t.me/test123/1/1234",
                 Link(group_id="test123", topic_id=1, post_id=1234),
@@ -137,7 +140,7 @@ class FormatTestCase(unittest.TestCase):
             ("self", Link(group_id="self")),
             (
                 "https://t.me/opencfdchannel/4434?comment=360409",
-                Link(group_id="opencfdchannel", comment_id=360409),
+                Link(group_id="opencfdchannel", post_id=4434, comment_id=360409),
             ),
             ("https://t.me/telegram/193", Link(group_id="telegram", post_id=193)),
             (

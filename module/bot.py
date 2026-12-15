@@ -1,6 +1,8 @@
 """Bot for media downloader"""
 
 import asyncio
+import functools
+from contextvars import ContextVar
 import os
 from datetime import datetime
 from typing import Callable, List, Union
@@ -22,7 +24,7 @@ from module.app import (
     TaskType,
     UploadStatus,
 )
-from module.bot_api_poller import BotApiFacadeClient, BotApiPoller
+from module.bot_api_poller import BotApiMessage
 from module.filter import Filter
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import Language, _t
@@ -37,12 +39,16 @@ from module.pyrogram_extension import (
     set_meta_data,
     upload_telegram_chat_message,
 )
+from module.task_runtime import run_with_timeout
+from module.telegram_gateway import TelegramBotClientAdapter, TelegramGateway
+from module.trusted_users import parse_user_ids
 from utils.file_management import (
     cleanup_dir_by_freeing,
     clear_dir_contents,
     get_dir_size,
 )
 from utils.format import (
+    extract_info_from_link,
     format_byte,
     parse_size_to_bytes,
     replace_date_time,
@@ -51,6 +57,9 @@ from utils.format import (
 from utils.meta_data import MetaData
 
 # pylint: disable = C0301, R0902
+
+LINK_RESOLUTION_TIMEOUT = 25
+LINK_RETRY_DELAYS = (2, 5)
 
 
 class DownloadBot:
@@ -73,6 +82,7 @@ class DownloadBot:
         self.task_node: dict = {}
         self.is_running = True
         self.allowed_user_ids: List[Union[int, str]] = []
+        self.owner_id = None
 
         meta = MetaData(datetime(2022, 8, 5, 14, 35, 12), 0, "", 0, 0, 0, "", 0)
         self.filter.set_meta_data(meta)
@@ -82,6 +92,273 @@ class DownloadBot:
         self.reply_task = None
         self.poller = None
         self._poller_task = None
+        self.finish_download_task: Callable = None
+        self.link_resolution_lock = asyncio.Lock()
+        self.last_successful_link_resolution = None
+        self.link_task_submit = None
+        self.link_task_service = None
+        self.link_task_stop = None
+        self.runtime_owner = None
+        self._listen_handler = None
+
+    def _bind_handler(self, handler, *, control=False):
+        """Scope legacy handlers to this account and fence business ingress."""
+        @functools.wraps(handler)
+        async def bound(client, message):
+            if not self.is_running:
+                return
+            owner = self.runtime_owner
+            if owner and not control and not owner._accepts_work(owner._generation):
+                if client is self.bot:
+                    await client.send_message(message.chat.id, "账号正在恢复，请稍后再提交。")
+                return
+            token = _bot_context.set(self)
+            try:
+                await handler(client, message)
+            finally:
+                _bot_context.reset(token)
+        return bound
+
+    def set_trusted_users(self, user_ids, persist=True):
+        """Save account authorization and replace the live gateway allowlist."""
+        user_ids = parse_user_ids(user_ids)
+        if persist:
+            path = self.app._resolve_path(self.app.config_file)
+            with open(path, encoding="utf-8") as stream:
+                config = self._yaml.load(stream) or {}
+            config["allowed_user_ids"] = user_ids
+            with open(path, "w", encoding="utf-8") as stream:
+                self._yaml.dump(config, stream)
+        self.app.config["allowed_user_ids"] = user_ids
+        self.app.allowed_user_ids = yaml.comments.CommentedSeq(user_ids)
+        self.allowed_user_ids = list(user_ids)
+        if self.owner_id is not None and self.owner_id not in self.allowed_user_ids:
+            self.allowed_user_ids.append(self.owner_id)
+        if self.poller:
+            self.poller.allowed_user_ids = {str(uid) for uid in self.allowed_user_ids}
+
+    async def handle_trust_command(self, client, message):
+        """Only the logged-in account owner may delegate access to this bot."""
+        chat_id = _reply_chat_id(message)
+        if self.owner_id is None or message.from_user.id != self.owner_id:
+            await client.send_message(chat_id, "仅账号本人可管理信任用户。")
+            return
+        args = message.text.strip().split()
+        command = args[0].split("@")[0].lower()
+        if command == "/trusted":
+            ids = [uid for uid in self.allowed_user_ids if uid != self.owner_id]
+            text = (
+                "信任用户：\n" + "\n".join(str(uid) for uid in ids) if ids else "暂无额外信任用户。"
+            )
+            await client.send_message(chat_id, text)
+            return
+        try:
+            ids = parse_user_ids(args[1:])
+            if len(ids) != 1:
+                raise ValueError("用法：/trust 用户ID 或 /untrust 用户ID")
+            target = ids[0]
+            if target == self.owner_id:
+                raise ValueError("账号本人始终拥有访问权限，无需添加或移除。")
+            trusted = [uid for uid in self.allowed_user_ids if uid != self.owner_id]
+            if command == "/trust":
+                trusted.append(target)
+            else:
+                trusted = [uid for uid in trusted if uid != target]
+            self.set_trusted_users(trusted)
+        except ValueError as error:
+            await client.send_message(chat_id, str(error))
+            return
+        except OSError:
+            logger.exception("Failed to persist trusted users")
+            await client.send_message(chat_id, "保存信任列表失败，请检查配置文件权限。")
+            return
+        action = "已信任" if command == "/trust" else "已取消信任"
+        await client.send_message(chat_id, f"{action} {target}，立即生效。")
+
+    async def handle_link_task(self, client, message):
+        """Bound per-account handler; never use the module-global Bot for links."""
+        args = message.text.strip().split()
+        command = args[0].split("@")[0].lower()
+        service = self.link_task_service
+        if not self.link_task_submit:
+            return await download_from_link(client, message)
+        submit = self.link_task_submit
+        message_id = getattr(message, "id", None)
+        if isinstance(message_id, int):
+            submit = functools.partial(
+                submit,
+                idempotency_key="bot:%s:%s" % (_reply_chat_id(message), message_id),
+            )
+        result = None
+        if command == "/link_tasks":
+            labels = {
+                "completed": "已完成",
+                "failed": "失败",
+                "paused": "已暂停",
+                "running": "执行中",
+                "scanning": "扫描中",
+                "waiting": "等待中",
+            }
+            lines = [
+                "%s %s 成功:%s 跳过:%s 失败:%s%s"
+                % (
+                    r["task_id"],
+                    labels.get(r["status"], r["status"]),
+                    r["downloaded"] + r["forwarded"],
+                    r["skipped"],
+                    r["failed"],
+                    " " + r["last_reason"] if r["last_reason"] else "",
+                )
+                for r in service.snapshot()[:10]
+            ]
+            await client.send_message(
+                _reply_chat_id(message), "\n".join(lines) or "暂无链接任务。"
+            )
+            return
+        if command in ("/resume_link", "/stop_link"):
+            try:
+                task_id = int(args[1])
+                result = (
+                    await service.resume(task_id)
+                    if command == "/resume_link"
+                    else self.link_task_stop(task_id)
+                )
+            except (IndexError, ValueError):
+                result = {"ok": False, "error": "请提供正确的任务 ID。"}
+        else:
+            try:
+                if command.startswith(("https://", "http://")):
+                    if len(args) != 1:
+                        raise ValueError("one link per message")
+                    result = await submit(args[0])
+                elif command == "/download_link":
+                    result = await submit(args[1], args[2] if len(args) > 2 else "auto")
+                elif command == "/forward_link":
+                    result = await submit(
+                        args[1], args[3] if len(args) > 3 else "auto", args[2]
+                    )
+                elif command in ("/download", "/forward"):
+                    location = extract_info_from_link(args[1])
+                    if not (location.topic_id or location.comment_id):
+                        handler = (
+                            download_from_bot
+                            if command == "/download"
+                            else forward_messages
+                        )
+                        return await handler(client, message)
+                    scope = "comments" if location.comment_id else "topic"
+                    if command == "/download":
+                        parts = message.text.split(maxsplit=4)
+                        result = await submit(
+                            parts[1],
+                            scope,
+                            start_id=int(parts[2]),
+                            end_id=int(parts[3]),
+                            filter_str=parts[4] if len(parts) > 4 else "",
+                        )
+                    else:
+                        parts = message.text.split(maxsplit=5)
+                        result = await submit(
+                            parts[1],
+                            scope,
+                            parts[2],
+                            int(parts[3]),
+                            int(parts[4]),
+                            parts[5] if len(parts) > 5 else "",
+                        )
+            except (IndexError, ValueError):
+                result = {
+                    "ok": False,
+                    "error": "用法：/download_link 链接 [auto|message|album|comments|topic]；/forward_link 链接 目标 [范围]",
+                }
+        if not result:
+            return
+        if not result.get("ok"):
+            await client.send_message(
+                _reply_chat_id(message), result.get("error", "任务创建失败。")
+            )
+            return
+        task_id = result["task_id"]
+        if command == "/stop_link":
+            await client.send_message(_reply_chat_id(message), f"任务 {task_id} 已请求停止。")
+            return
+        # Link jobs live in LinkTaskService, outside the legacy node updater.
+        # Observe the existing snapshot and edit a single standard status reply.
+        task = service.running.get(task_id)
+        text = self.build_link_status_message(task_id)
+        reply = await client.send_message(
+            _reply_chat_id(message),
+            text,
+            reply_to_message_id=getattr(message, "id", None),
+            parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
+        )
+        while True:
+            if task and not task.done():
+                await asyncio.wait({task}, timeout=3)
+            final = not task or task.done()
+            updated = self.build_link_status_message(task_id)
+            if updated != text:
+                try:
+                    await client.edit_message_text(
+                        chat_id=_reply_chat_id(message),
+                        message_id=reply.id,
+                        text=updated,
+                        parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
+                    )
+                    text = updated
+                except Exception as error:
+                    logger.warning(
+                        "Link progress update failed task_id={} error_type={}",
+                        task_id,
+                        type(error).__name__,
+                    )
+                    if final:
+                        await client.send_message(
+                            _reply_chat_id(message),
+                            updated,
+                            parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
+                        )
+            if final:
+                break
+        self.last_successful_direct_media_resolution = None
+
+    def build_link_status_message(self, task_id):
+        """Render durable job counters with the existing Bot status formatter."""
+        summary = next(
+            (
+                row
+                for row in self.link_task_service.snapshot()
+                if row["task_id"] == task_id
+            ),
+            {},
+        )
+        forward = summary.get("type") == "Forward"
+        node = TaskNode(
+            chat_id=int(summary.get("chat_id", 0)),
+            task_id=task_id,
+            upload_telegram_chat_id=1 if forward else None,
+        )
+        node.total_download_byte = summary.get("downloaded_bytes", 0)
+        node.total_download_task = 0 if forward else summary.get("total", 0)
+        node.success_download_task = summary.get("downloaded", 0)
+        node.failed_download_task = 0 if forward else summary.get("failed", 0)
+        node.skip_download_task = 0 if forward else summary.get("skipped", 0)
+        if forward:
+            node.total_forward_task = summary.get("total", 0)
+            node.success_forward_task = summary.get("forwarded", 0)
+            node.failed_forward_task = summary.get("failed", 0)
+            node.skip_forward_task = summary.get("skipped", 0)
+        text = build_bot_status_message(node)
+        state = {
+            "waiting": "等待中",
+            "scanning": "扫描中",
+            "paused": "已暂停",
+            "failed": "失败",
+        }.get(summary.get("status"))
+        if state:
+            reason = str(summary.get("last_reason", "")).replace("`", "'")[:500]
+            text = text[:-1] + f"\n状态：{state} {reason}\n`"
+        return text
 
     def gen_task_id(self) -> int:
         """Gen task id"""
@@ -94,7 +371,7 @@ class DownloadBot:
 
     def remove_task_node(self, task_id: int):
         """Remove task node"""
-        self.task_node.pop(task_id)
+        self.task_node.pop(task_id, None)
 
     def stop_task(self, task_id: str):
         """Stop task"""
@@ -109,16 +386,50 @@ class DownloadBot:
             except Exception:
                 return
 
+    async def _maintain_reply_updates(self):
+        for attempt in range(3):
+            try:
+                await self.update_reply_message()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.error(
+                    "Status updater failed error_type={}", type(error).__name__
+                )
+                if not self.is_running:
+                    return
+                await asyncio.sleep(2**attempt)
+
     async def update_reply_message(self):
         """Update reply message"""
         while self.is_running:
+            finished = []
             for key, value in self.task_node.copy().items():
-                if value.is_running:
-                    await report_bot_status(self.bot, value)
-
-            for key, value in self.task_node.copy().items():
-                if value.is_running and value.is_finish():
+                if value.is_finish() and (
+                    value.is_running or value.is_stop_transmission
+                ):
+                    value.is_running = False
                     self.remove_task_node(key)
+                    if self.finish_download_task:
+                        self.finish_download_task(key)
+                    finished.append((key, value))
+            for key, value in finished + list(self.task_node.copy().items()):
+                if value.is_running or (key, value) in finished:
+                    try:
+                        await run_with_timeout(
+                            report_bot_status(
+                                self.bot, value, immediate_reply=not value.is_running
+                            ),
+                            self.app.notification_timeout,
+                            pending=self.app.unresponsive_operations,
+                        )
+                    except Exception as error:
+                        logger.warning(
+                            "Status notification failed task={} error_type={}",
+                            key,
+                            type(error).__name__,
+                        )
             await asyncio.sleep(3)
 
     def assign_config(self, _config: dict):
@@ -151,28 +462,31 @@ class DownloadBot:
         client: pyrogram.Client,
         add_download_task: Callable,
         download_chat_task: Callable,
+        finish_download_task: Callable = None,
     ):
         """Start bot"""
-        # Use Bot API HTTP facade instead of Pyrogram MTProto bot client.
-        # This avoids the MTProto connection stealing updates from the
-        # Bot API HTTP poller (confirmed pyrotgfork 2.2.1 bug).
-        self.bot = BotApiFacadeClient(app.bot_token)
-        self.bot.loop = getattr(app, "loop", None)
-        # A dedicated MTProto bot client is still required for media fetch/download.
-        self.bot_media_client = pyrogram.Client(
-            app.application_name + "_bot_media",
-            api_hash=app.api_hash,
-            api_id=app.api_id,
+        self.poller = TelegramGateway(
             bot_token=app.bot_token,
-            workdir=app.session_file_path,
-            proxy=app.proxy,
-            no_updates=True,
-            skip_updates=True,
+            allowed_user_ids=[],
+            loop=app.loop,
+            proxy=app.bot_api_proxy,
+            notification_timeout=app.notification_timeout,
         )
-
+        await self.poller.initialize()
+        self.bot = TelegramBotClientAdapter(self.poller)
+        self.bot.loop = getattr(app, "loop", None)
+        self.poller.bot_client = self.bot
         # 命令列表
         commands = [
+            {"command": "trust", "description": "信任用户 ID（仅账号本人）"},
+            {"command": "untrust", "description": "取消信任用户 ID（仅账号本人）"},
+            {"command": "trusted", "description": "查看信任用户（仅账号本人）"},
             {"command": "help", "description": _t("Help")},
+            {"command": "download_link", "description": "下载消息、相册、话题或全部评论"},
+            {"command": "forward_link", "description": "转发指定链接的媒体"},
+            {"command": "link_tasks", "description": "查看链接任务状态"},
+            {"command": "resume_link", "description": "恢复暂停或失败的链接任务"},
+            {"command": "stop_link", "description": "停止链接任务"},
             {
                 "command": "get_info",
                 "description": _t("Get group and user info from message link"),
@@ -220,10 +534,7 @@ class DownloadBot:
         self.client = client
         self.add_download_task = add_download_task
         self.download_chat_task = download_chat_task
-
-        # Sync module-level _bot so all handler functions reference this instance
-        global _bot
-        _bot = self
+        self.finish_download_task = finish_download_task
 
         # load config
         if os.path.exists(self.config_path):
@@ -233,56 +544,83 @@ class DownloadBot:
                     self.config = config
                     self.assign_config(self.config)
 
-        try:
-            await self.bot_media_client.start()
-            media_me = await self.bot_media_client.get_me()
-            logger.info(
-                f"Bot media client started: @{media_me.username} (id={media_me.id})"
-            )
-        except Exception as e:
-            logger.warning(f"Failed to start bot media client: {e}")
-            self.bot_media_client = None
-
         # Get bot info via Bot API HTTP (no MTProto connection)
         self.bot_info = await self.bot.get_me()
         logger.info(f"Bot info: @{self.bot_info.username} (id={self.bot_info.id})")
 
+        # The Bot API receives updates, while this separate MTProto session
+        # reads the exact message copy in the Bot's private chat. It must not
+        # receive updates itself, otherwise it can interfere with long polling.
+        try:
+            self.bot_media_client = pyrogram.Client(
+                app.application_name + "_bot_media",
+                api_hash=app.api_hash,
+                api_id=app.api_id,
+                bot_token=app.bot_token,
+                workdir=app.session_file_path,
+                proxy=app.proxy,
+                no_updates=True,
+                skip_updates=True,
+            )
+            await self.bot_media_client.start()
+            media_me = await self.bot_media_client.get_me()
+            if media_me.id != self.bot_info.id:
+                raise RuntimeError("Bot MTProto identity does not match Bot API")
+            logger.info("Bot MTProto media client connected id={}", media_me.id)
+        except Exception as err:
+            logger.warning(
+                "Bot MTProto media client unavailable error_type={}",
+                type(err).__name__,
+            )
+            if self.bot_media_client:
+                try:
+                    await self.bot_media_client.stop()
+                except Exception:
+                    raise
+            self.bot_media_client = None
+
         for allowed_user_id in self.app.allowed_user_ids:
             try:
-                chat = await self.client.get_chat(allowed_user_id)
-                self.allowed_user_ids.append(chat.id)
+                if str(allowed_user_id).isdigit() and int(allowed_user_id) > 0:
+                    self.allowed_user_ids.append(int(allowed_user_id))
+                else:
+                    chat = await self.client.get_chat(allowed_user_id)
+                    self.allowed_user_ids.append(chat.id)
             except Exception as e:
                 logger.warning(f"set allowed_user_ids error: {e}")
 
         admin = await self.client.get_me()
+        self.owner_id = admin.id
         self.allowed_user_ids.append(admin.id)
 
         await self.bot.set_bot_commands(commands)
 
-        # No Pyrogram handler registration needed — all message routing
-        # is handled by BotApiPoller via Bot API HTTP long-polling.
-
         # Listen for forwarded messages on the USER client (not the bot)
-        self.client.add_handler(MessageHandler(listen_forward_msg))
+        self._listen_handler = MessageHandler(self._bind_handler(listen_forward_msg))
+        self.client.add_handler(self._listen_handler)
 
         try:
             await send_help_str(self.bot, admin.id)
         except Exception as e:
             logger.warning(f"Failed to send welcome message: {e}")
 
-        self.reply_task = self.app.loop.create_task(self.update_reply_message())
+        self.reply_task = self.app.loop.create_task(self._maintain_reply_updates())
 
-        # Start Bot API HTTP poller — the ONLY update receiver
-        self.poller = BotApiPoller(
-            bot_token=app.bot_token,
-            allowed_user_ids=self.allowed_user_ids,
-            loop=self.app.loop,
-        )
-        self.poller.bot_client = self.bot
+        self.poller.allowed_user_ids = {
+            str(user_id) for user_id in self.allowed_user_ids
+        }
         self.poller.set_handlers(
             command_handlers={
-                "download": download_from_bot,
-                "forward": forward_messages,
+                "trust": self.handle_trust_command,
+                "untrust": self.handle_trust_command,
+                "trusted": self.handle_trust_command,
+                "download": self.handle_link_task,
+                "forward": self.handle_link_task,
+                "download_link": self.handle_link_task,
+                "forward_link": self.handle_link_task,
+                "link_tasks": self.handle_link_task,
+                "resume_link": self.handle_link_task,
+                "stop_link": self.handle_link_task,
                 "forward_to_comments": forward_to_comments,
                 "listen_forward": set_listen_forward_msg,
                 "help": help_command,
@@ -294,17 +632,34 @@ class DownloadBot:
                 "stop": stop,
             },
             regex_handlers=[
-                (r"^https://t\.me", download_from_link),
+                (r"^https?://(?:t\.me|telegram\.me)/", self.handle_link_task),
                 (r"^/forward[-_]clean(?:@\w+)?(\s|$)", forward_clean),
                 (r"^/forward[-_]limit(?:@\w+)?(\s|$)", set_forward_limit),
             ],
             media_handler=download_forward_media,
             callback_handler=on_query_handler,
         )
-        self._poller_task = self.app.loop.create_task(self.poller.run())
+        controls = {"trust", "untrust", "trusted", "help", "start", "stop",
+                    "stop_link", "link_tasks"}
+        self.poller._command_handlers = {
+            name: self._bind_handler(handler, control=name in controls)
+            for name, handler in self.poller._command_handlers.items()
+        }
+        self.poller._regex_handlers = [
+            (pattern, self._bind_handler(handler))
+            for pattern, handler in self.poller._regex_handlers
+        ]
+        self.poller._media_handler = self._bind_handler(self.poller._media_handler)
+        self.poller._callback_handler = self._bind_handler(self.poller._callback_handler, control=True)
+        await self.poller.start()
 
 
 _bot = DownloadBot()
+_bot_context = ContextVar("download_bot_context", default=None)
+
+
+def _current_bot():
+    return _bot_context.get() or _bot
 
 
 async def start_download_bot(
@@ -325,7 +680,7 @@ async def stop_download_bot():
         _bot.reply_task.cancel()
     _bot.stop_task("all")
     if hasattr(_bot, "poller") and _bot.poller:
-        _bot.poller.stop()
+        await _bot.poller.stop()
     if hasattr(_bot, "_poller_task") and _bot._poller_task:
         _bot._poller_task.cancel()
     if hasattr(_bot, "bot_media_client") and _bot.bot_media_client:
@@ -355,7 +710,7 @@ async def send_help_str(client: pyrogram.Client, chat_id):
 
     latest_release_str = ""
     # try:
-    #     latest_release = get_latest_release(_bot.app.proxy)
+    #     latest_release = get_latest_release(_current_bot().app.proxy)
 
     #     latest_release_str = (
     #         f"{_t('New Version')}: [{latest_release['name']}]({latest_release['html_url']})\an"
@@ -371,9 +726,16 @@ async def send_help_str(client: pyrogram.Client, chat_id):
         f"{latest_release_str}\n"
         f"{_t('Available commands:')}\n"
         f"/help - {_t('Show available commands')}\n"
+        "/trust 用户ID - 添加信任用户（仅账号本人）\n"
+        "/untrust 用户ID - 取消信任用户（仅账号本人）\n"
+        "/trusted - 查看信任用户（仅账号本人）\n"
         f"/get_info - {_t('Get group and user info from message link')}\n"
         f"/download - {_t('Download messages')}\n"
         f"/forward - {_t('Forward messages')}\n"
+        "/download_link 链接 [auto|message|album|comments|topic] - 链接下载\n"
+        "/forward_link 链接 目标 [范围] - 链接转发，收藏夹目标填 me\n"
+        "/link_tasks - 查看链接任务\n"
+        "/stop_link ID / /resume_link ID - 停止或恢复链接任务\n"
         f"/listen_forward - {_t('Listen for forwarded messages')}\n"
         f"/forward_to_comments - {_t('Forward a specific media to a comment section')}\n"
         f"/set_language - {_t('Set language')}\n"
@@ -427,7 +789,7 @@ async def set_language(client: pyrogram.Client, message: pyrogram.types.Message)
 
     try:
         language = Language[language.upper()]
-        _bot.app.set_language(language)
+        _current_bot().app.set_language(language)
         await client.send_message(
             message.from_user.id, f"{_t('Language set to')} {language.name}"
         )
@@ -449,8 +811,8 @@ async def toggle_cleanup(client: pyrogram.Client, message: pyrogram.types.Messag
         return
 
     enabled = args[1].lower() == "on"
-    _bot.app.after_upload_telegram_delete = enabled
-    _bot.app.config["after_upload_telegram_delete"] = enabled
+    _current_bot().app.after_upload_telegram_delete = enabled
+    _current_bot().app.config["after_upload_telegram_delete"] = enabled
     await client.send_message(
         message.from_user.id,
         _t("Cleanup after upload is turned on")
@@ -461,8 +823,8 @@ async def toggle_cleanup(client: pyrogram.Client, message: pyrogram.types.Messag
 
 async def forward_clean(client: pyrogram.Client, message: pyrogram.types.Message):
     """清理 forward 与 forward/temp"""
-    forward_root = _bot.app.forward_save_path
-    forward_temp = _bot.app.forward_temp_path
+    forward_root = _current_bot().app.forward_save_path
+    forward_temp = _current_bot().app.forward_temp_path
     os.makedirs(forward_root, exist_ok=True)
     freed = clear_dir_contents(forward_root)
     os.makedirs(forward_temp, exist_ok=True)
@@ -484,8 +846,8 @@ async def set_forward_limit(client: pyrogram.Client, message: pyrogram.types.Mes
 
     value = args[1].lower()
     if value in ("off", "0", "disable", "none"):
-        _bot.app.forward_max_size = 0
-        _bot.app.config["forward_max_size"] = 0
+        _current_bot().app.forward_max_size = 0
+        _current_bot().app.config["forward_max_size"] = 0
         await client.send_message(message.from_user.id, "已关闭 forward 容量上限")
         return
 
@@ -497,15 +859,15 @@ async def set_forward_limit(client: pyrogram.Client, message: pyrogram.types.Mes
         )
         return
 
-    _bot.app.forward_max_size = size_bytes
-    _bot.app.config["forward_max_size"] = size_bytes
+    _current_bot().app.forward_max_size = size_bytes
+    _current_bot().app.config["forward_max_size"] = size_bytes
 
-    os.makedirs(_bot.app.forward_save_path, exist_ok=True)
-    total_size = get_dir_size(_bot.app.forward_save_path)
+    os.makedirs(_current_bot().app.forward_save_path, exist_ok=True)
+    total_size = get_dir_size(_current_bot().app.forward_save_path)
     freed = 0
     if total_size >= size_bytes:
         freed = cleanup_dir_by_freeing(
-            _bot.app.forward_save_path, int(size_bytes * 0.3)
+            _current_bot().app.forward_save_path, int(size_bytes * 0.3)
         )
 
     await client.send_message(
@@ -533,16 +895,16 @@ async def get_info(client: pyrogram.Client, message: pyrogram.types.Message):
         )
         return
 
-    chat_id, message_id, _ = await parse_link(_bot.client, args[1])
+    chat_id, message_id, _ = await parse_link(_current_bot().client, args[1])
 
     entity = None
     if chat_id:
-        entity = await _bot.client.get_chat(chat_id)
+        entity = await _current_bot().client.get_chat(chat_id)
 
     if entity:
         if message_id:
             _message = await retry(
-                _bot.client.get_messages,
+                _current_bot().client.get_messages,
                 kwargs={"chat_id": chat_id, "message_ids": message_id},
             )
             if _message:
@@ -592,9 +954,9 @@ async def add_filter(client: pyrogram.Client, message: pyrogram.types.Message):
         return
 
     filter_str = replace_date_time(args[1])
-    res, err = _bot.filter.check_filter(filter_str)
+    res, err = _current_bot().filter.check_filter(filter_str)
     if res:
-        _bot.app.down = args[1]
+        _current_bot().app.down = args[1]
         await client.send_message(
             message.from_user.id, f"{_t('Add download filter')} : {args[1]}"
         )
@@ -612,17 +974,110 @@ async def direct_download(
     download_message: pyrogram.types.Message,
     client: pyrogram.Client = None,
 ):
-    """Direct Download"""
+    """Enqueue a direct download without making status notifications critical."""
+
+    # Bot API message IDs are scoped to the bot dialog. The Bot MTProto session
+    # sees that exact dialog and is therefore the authoritative media reader.
+    if isinstance(download_message, BotApiMessage):
+        bot_message = download_message
+        logger.info(
+            "Direct Bot media resolving message_id={} media_type={}",
+            download_message.id,
+            getattr(getattr(download_message, "media", None), "value", "unknown"),
+        )
+        direct_media_client = download_bot.bot_media_client
+        download_message = None
+        if direct_media_client:
+            try:
+                download_message = await _resolve_with_retry(
+                    lambda: direct_media_client.get_messages(
+                        chat_id=bot_message.chat.id, message_ids=bot_message.id
+                    ),
+                    "读取 Bot 媒体",
+                )
+                if (
+                    download_message
+                    and not getattr(download_message, "empty", False)
+                    and getattr(download_message, "media", None)
+                ):
+                    chat_id = bot_message.chat.id
+                    client = direct_media_client
+                    download_bot.last_successful_direct_media_resolution = (
+                        datetime.utcnow().isoformat() + "Z"
+                    )
+                    logger.info(
+                        "Bot MTProto media resolved message_id={} chat_id={}",
+                        bot_message.id,
+                        chat_id,
+                    )
+            except Exception as err:
+                logger.warning(
+                    "Bot MTProto media resolution failed message_id={} error_type={}",
+                    message.id,
+                    type(err).__name__,
+                )
+
+        # A channel origin is a valid secondary source only when the Bot's own
+        # message copy cannot be retrieved.
+        if (
+            not download_message
+            or getattr(download_message, "empty", False)
+            or not getattr(download_message, "media", None)
+        ):
+            origin = _forward_origin_source(bot_message)
+            if origin and download_bot.client:
+                origin_chat_id, origin_message_id = origin
+                logger.info(
+                    "Direct Bot media falling back to forward origin chat_id={} message_id={}",
+                    origin_chat_id,
+                    origin_message_id,
+                )
+                try:
+                    download_message = await _resolve_with_retry(
+                        lambda: download_bot.client.get_messages(
+                            chat_id=origin_chat_id, message_ids=origin_message_id
+                        ),
+                        "读取转发源消息",
+                    )
+                    chat_id = origin_chat_id
+                    client = download_bot.client
+                except Exception as err:
+                    logger.warning(
+                        "Forward origin resolution failed message_id={} error_type={}",
+                        message.id,
+                        type(err).__name__,
+                    )
+
+        if (
+            not download_message
+            or getattr(download_message, "empty", False)
+            or not getattr(download_message, "media", None)
+        ):
+            logger.warning(
+                "Direct Bot media unavailable after resolution message_id={}",
+                message.id,
+            )
+            failure_text = (
+                "Bot 媒体读取失败。请稍后重试。"
+                if not direct_media_client
+                else "无法读取 Bot 媒体副本或转发源消息。"
+            )
+            await download_bot.bot.send_message(
+                _reply_chat_id(message),
+                failure_text,
+                reply_to_message_id=message.id,
+            )
+            return False
 
     node = TaskNode(
         chat_id=chat_id,
         from_user_id=message.from_user.id,
         limit=1,
         bot=download_bot.bot,
-        task_id=_bot.gen_task_id(),
+        task_id=_current_bot().gen_task_id(),
     )
     node.source_type = "direct_message"
-    node.reply_chat_id = message.from_user.id
+    node.reply_chat_id = _reply_chat_id(message)
 
     download_client = client
     if not (
@@ -630,7 +1085,7 @@ async def direct_download(
         and hasattr(download_client, "get_messages")
         and hasattr(download_client, "download_media")
     ):
-        download_client = download_bot.bot_media_client
+        download_client = download_bot.client
 
     if not download_client:
         logger.error(
@@ -638,40 +1093,58 @@ async def direct_download(
             chat_id,
         )
         await download_bot.bot.send_message(
-            message.from_user.id,
-            "当前媒体下载客户端不可用，请稍后重试。",
+            node.reply_chat_id,
+            "下载账号当前不可用，请稍后重试。",
             reply_to_message_id=message.id,
         )
-        return
+        return False
 
     node.client = download_client
-    _bot.add_task_node(node)
+    _current_bot().add_task_node(node)
 
-    enqueue_ok = await _bot.add_download_task(
+    enqueue_ok = await _current_bot().add_download_task(
         download_message,
         node,
     )
     if not enqueue_ok:
-        _bot.remove_task_node(node.task_id)
+        _current_bot().remove_task_node(node.task_id)
         await download_bot.bot.send_message(
-            message.from_user.id,
+            node.reply_chat_id,
             f"Direct download enqueue failed. task id: {node.task_id}",
             reply_to_message_id=message.id,
         )
-        return
+        return False
 
-    replay_message = build_bot_status_message(node)
-    last_reply_message = await download_bot.bot.send_message(
-        message.from_user.id,
-        replay_message,
-        reply_to_message_id=message.id,
-        parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
+    logger.info(
+        "Direct Bot media enqueued task_id={} source_message_id={}",
+        node.task_id,
+        download_message.id,
     )
-    node.reply_message_id = last_reply_message.id
-    node.reply_message = replay_message
-    node.last_edit_msg = replay_message
+
+    # The worker can now process this node. A Bot API notification failure must
+    # not reclassify the already-enqueued download as a source-link failure.
     node.is_running = True
+    replay_message = build_bot_status_message(node)
+    try:
+        last_reply_message = await download_bot.bot.send_message(
+            node.reply_chat_id,
+            replay_message,
+            reply_to_message_id=message.id,
+            parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
+        )
+        node.reply_message_id = last_reply_message.id
+        node.reply_message = replay_message
+        node.last_edit_msg = replay_message
+    except Exception as err:
+        logger.warning(
+            "Bot notification failed after enqueue task_id={} error_type={}",
+            node.task_id,
+            type(err).__name__,
+        )
+        return True
+
     await report_bot_status(download_bot.bot, node, immediate_reply=True)
+    return True
 
 
 async def download_forward_media(
@@ -689,7 +1162,7 @@ async def download_forward_media(
     """
 
     if message.media and getattr(message, message.media.value):
-        await direct_download(_bot, message.from_user.id, message, message, client)
+        await direct_download(_current_bot(), message.from_user.id, message, message, client)
         return
 
     await client.send_message(
@@ -697,6 +1170,86 @@ async def download_forward_media(
         f"1. {_t('Direct download, directly forward the message to your robot')}\n\n",
         parse_mode=pyrogram.enums.ParseMode.HTML,
     )
+
+
+def _reply_chat_id(message) -> int:
+    """Keep bot replies in the chat that submitted the link."""
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    return chat_id if isinstance(chat_id, (int, str)) else message.from_user.id
+
+
+def _forward_origin_source(message: BotApiMessage):
+    """Return the original chat/message pair carried by a forwarded Bot update."""
+    raw = getattr(message, "_message", {})
+    origin = raw.get("forward_origin") or {}
+    chat = origin.get("chat") or origin.get("sender_chat")
+    message_id = origin.get("message_id")
+
+    # Bot API versions before forward_origin used these two top-level fields.
+    if not chat:
+        chat = raw.get("forward_from_chat")
+    if not message_id:
+        message_id = raw.get("forward_from_message_id")
+
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    try:
+        return int(chat_id), int(message_id)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _ensure_link_client() -> bool:
+    """Reconnect the shared source client only when it is safe to do so."""
+    source_client = _current_bot().client
+    owner = _current_bot().runtime_owner
+    if owner:
+        return owner._accepts_work(owner._generation) and bool(source_client.is_connected)
+    if getattr(source_client, "is_connected", True):
+        return True
+
+    async with _current_bot().link_resolution_lock:
+        if getattr(source_client, "is_connected", True):
+            return True
+        if any(getattr(node, "is_running", False) for node in _current_bot().task_node.values()):
+            return False
+        reconnect = getattr(source_client, "restart", None) or getattr(
+            source_client, "start", None
+        )
+        if reconnect is None:
+            return False
+        try:
+            await asyncio.wait_for(reconnect(), timeout=LINK_RESOLUTION_TIMEOUT)
+        except Exception as err:
+            logger.warning(
+                "Unable to reconnect source Telegram client error_type={}",
+                type(err).__name__,
+            )
+            return False
+        return bool(getattr(source_client, "is_connected", True))
+
+
+async def _resolve_with_retry(operation, operation_name: str):
+    """Bound source lookups so a broken MTProto socket cannot hang a link task."""
+    attempts = len(LINK_RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            return await asyncio.wait_for(operation(), timeout=LINK_RESOLUTION_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            if attempt == attempts - 1:
+                raise RuntimeError(f"{operation_name}: {err}") from err
+            delay = LINK_RETRY_DELAYS[attempt]
+            logger.warning(
+                "{} failed on attempt {}/{}, retrying in {}s: {}",
+                operation_name,
+                attempt + 1,
+                attempts,
+                delay,
+                err,
+            )
+            await asyncio.sleep(delay)
 
 
 async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Message):
@@ -711,7 +1264,7 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
         None
     """
 
-    if not message.text or not message.text.startswith("https://t.me"):
+    if not message.text:
         return
 
     msg = (
@@ -719,36 +1272,97 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
         "<i>https://t.me/12000000/1</i>\n\n"
     )
 
-    text = message.text.split()
+    text = message.text.strip().split()
     if len(text) != 1:
         await client.send_message(
-            message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
+            _reply_chat_id(message), msg, parse_mode=pyrogram.enums.ParseMode.HTML
         )
-
-    chat_id, message_id, _ = await parse_link(_bot.client, text[0])
-
-    entity = None
-    if chat_id:
-        entity = await _bot.client.get_chat(chat_id)
-    if entity:
-        if message_id:
-            download_message = await retry(
-                _bot.client.get_messages,
-                kwargs={"chat_id": chat_id, "message_ids": message_id},
-            )
-            if download_message:
-                await direct_download(_bot, entity.id, message, download_message)
-            else:
-                await client.send_message(
-                    message.from_user.id,
-                    f"{_t('From')} {entity.title} {_t('download')} {message_id} {_t('error')}!",
-                    reply_to_message_id=message.id,
-                )
         return
 
+    source_url = text[0]
+    if not source_url.startswith(("https://t.me/", "http://t.me/")):
+        return
+
+    link = extract_info_from_link(source_url)
+    if not link.group_id or not (link.post_id or link.comment_id):
+        await client.send_message(
+            _reply_chat_id(message),
+            "链接格式无效。请发送单条消息链接，例如 https://t.me/channel/123 。",
+            reply_to_message_id=message.id,
+        )
+        return
+
+    reply_chat_id = _reply_chat_id(message)
     await client.send_message(
-        message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
+        reply_chat_id,
+        "正在解析链接并创建下载任务...",
+        reply_to_message_id=message.id,
     )
+
+    if not await _ensure_link_client():
+        await client.send_message(
+            reply_chat_id,
+            "下载账号当前未连接，且存在运行中的任务；请稍后重试。",
+            reply_to_message_id=message.id,
+        )
+        return
+
+    try:
+        async with _current_bot().link_resolution_lock:
+            chat_id, message_id, _ = await _resolve_with_retry(
+                lambda: parse_link(_current_bot().client, source_url), "解析链接"
+            )
+            if not chat_id or not message_id:
+                raise RuntimeError("链接没有可下载的消息编号")
+            entity = await _resolve_with_retry(
+                lambda: _current_bot().client.get_chat(chat_id), "访问源频道"
+            )
+            download_message = await _resolve_with_retry(
+                lambda: _current_bot().client.get_messages(
+                    chat_id=chat_id, message_ids=message_id
+                ),
+                "读取源消息",
+            )
+
+        if (
+            not entity
+            or not download_message
+            or getattr(download_message, "empty", False)
+        ):
+            await client.send_message(
+                reply_chat_id,
+                "无法读取该消息。请确认下载账号已加入私有群组，且链接指向存在的消息。",
+                reply_to_message_id=message.id,
+            )
+            return
+
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:
+        logger.warning(
+            "Link download resolution failed error_type={}", type(err).__name__
+        )
+        await client.send_message(
+            reply_chat_id,
+            "无法访问链接对应的频道或消息（网络超时、账号未加入群组或链接无效）。请稍后重试。",
+            reply_to_message_id=message.id,
+        )
+        return
+
+    _current_bot().last_successful_link_resolution = datetime.utcnow().isoformat() + "Z"
+    try:
+        await direct_download(
+            _current_bot(), entity.id, message, download_message, client=_current_bot().client
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:
+        logger.warning("Link download enqueue failed error_type={}", type(err).__name__)
+        await client.send_message(
+            reply_chat_id,
+            "下载任务入队失败，请稍后重试。",
+            reply_to_message_id=message.id,
+        )
 
 
 # pylint: disable = R0912, R0915,R0914
@@ -797,16 +1411,16 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
 
     if download_filter:
         download_filter = replace_date_time(download_filter)
-        res, err = _bot.filter.check_filter(download_filter)
+        res, err = _current_bot().filter.check_filter(download_filter)
         if not res:
             await client.send_message(
                 message.from_user.id, err, reply_to_message_id=message.id
             )
             return
     try:
-        chat_id, _, _ = await parse_link(_bot.client, url)
+        chat_id, _, _ = await parse_link(_current_bot().client, url)
         if chat_id:
-            entity = await _bot.client.get_chat(chat_id)
+            entity = await _current_bot().client.get_chat(chat_id)
         if entity:
             chat_title = entity.title
             reply_message = f"from {chat_title} "
@@ -827,25 +1441,25 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
                 limit=limit,
                 start_offset_id=start_offset_id,
                 end_offset_id=end_offset_id,
-                bot=_bot.bot,
-                task_id=_bot.gen_task_id(),
+                bot=_current_bot().bot,
+                task_id=_current_bot().gen_task_id(),
             )
-            _bot.add_task_node(node)
-            download_message = await _bot.client.get_messages(
+            _current_bot().add_task_node(node)
+            download_message = await _current_bot().client.get_messages(
                 chat_id=entity.id,
                 message_ids=start_offset_id,
             )
             if not download_message or getattr(download_message, "empty", False):
-                _bot.remove_task_node(node.task_id)
+                _current_bot().remove_task_node(node.task_id)
                 await client.send_message(
                     message.from_user.id,
                     f"/download target message not found. task id: {node.task_id}",
                     reply_to_message_id=message.id,
                 )
                 return
-            enqueue_ok = await _bot.add_download_task(download_message, node)
+            enqueue_ok = await _current_bot().add_download_task(download_message, node)
             if not enqueue_ok:
-                _bot.remove_task_node(node.task_id)
+                _current_bot().remove_task_node(node.task_id)
                 await client.send_message(
                     message.from_user.id,
                     f"/download enqueue failed. task id: {node.task_id}",
@@ -887,8 +1501,8 @@ async def get_forward_task_node(
 
         limit = end_offset_id - offset_id + 1
 
-    src_chat_id, _, _ = await parse_link(_bot.client, src_chat_link)
-    dst_chat_id, target_msg_id, topic_id = await parse_link(_bot.client, dst_chat_link)
+    src_chat_id, _, _ = await parse_link(_current_bot().client, src_chat_link)
+    dst_chat_id, target_msg_id, topic_id = await parse_link(_current_bot().client, dst_chat_link)
 
     if not src_chat_id or not dst_chat_id:
         logger.info(f"{src_chat_id} {dst_chat_id}")
@@ -900,8 +1514,8 @@ async def get_forward_task_node(
         return None
 
     try:
-        src_chat = await _bot.client.get_chat(src_chat_id)
-        dst_chat = await _bot.client.get_chat(dst_chat_id)
+        src_chat = await _current_bot().client.get_chat(src_chat_id)
+        dst_chat = await _current_bot().client.get_chat(dst_chat_id)
     except Exception as e:
         await client.send_message(
             message.from_user.id,
@@ -923,7 +1537,7 @@ async def get_forward_task_node(
 
     if download_filter:
         download_filter = replace_date_time(download_filter)
-        res, err = _bot.filter.check_filter(download_filter)
+        res, err = _current_bot().filter.check_filter(download_filter)
         if not res:
             await client.send_message(
                 message.from_user.id, err, reply_to_message_id=message.id
@@ -946,22 +1560,22 @@ async def get_forward_task_node(
         limit=limit,
         start_offset_id=offset_id,
         end_offset_id=end_offset_id,
-        bot=_bot.bot,
-        task_id=_bot.gen_task_id(),
+        bot=_current_bot().bot,
+        task_id=_current_bot().gen_task_id(),
         task_type=task_type,
         topic_id=topic_id,
     )
 
     if target_msg_id and reply_comment:
-        node.reply_to_message = await _bot.client.get_discussion_message(
+        node.reply_to_message = await _current_bot().client.get_discussion_message(
             dst_chat_id, target_msg_id
         )
 
-    _bot.add_task_node(node)
+    _current_bot().add_task_node(node)
 
     # Always use the user client for uploads since the bot facade
     # (BotApiFacadeClient) cannot upload files via MTProto.
-    node.upload_user = _bot.client
+    node.upload_user = _current_bot().client
 
     return node
 
@@ -1022,7 +1636,7 @@ async def forward_message_impl(
     if not node.has_protected_content:
         try:
             async for item in get_chat_history_v2(  # type: ignore
-                _bot.client,
+                _current_bot().client,
                 node.chat_id,
                 limit=node.limit,
                 max_id=node.end_offset_id,
@@ -1064,15 +1678,19 @@ async def forward_message_impl(
                     # If 3+ consecutive timeouts, the connection is likely dead.
                     # Force reconnect by stopping and restarting the client session.
                     if _consecutive_timeouts >= 3:
+                        if _current_bot().runtime_owner:
+                            node.stop_transmission()
+                            node.last_download_reason = "发送结果待核对，账号连接交由恢复控制器处理"
+                            break
                         logger.error(
                             f"3 consecutive timeouts — forcing client reconnect"
                         )
                         try:
-                            await asyncio.wait_for(_bot.client.stop(), timeout=10)
+                            await asyncio.wait_for(_current_bot().client.stop(), timeout=10)
                         except Exception:
                             pass
                         try:
-                            await asyncio.wait_for(_bot.client.start(), timeout=30)
+                            await asyncio.wait_for(_current_bot().client.start(), timeout=30)
                         except Exception as reconn_err:
                             logger.error(f"Reconnect failed: {reconn_err}")
                             break
@@ -1125,21 +1743,21 @@ async def forward_normal_content(
         caption = message.caption
         if caption:
             caption = validate_title(caption)
-            _bot.app.set_caption_name(node.chat_id, message.media_group_id, caption)
+            _current_bot().app.set_caption_name(node.chat_id, message.media_group_id, caption)
         else:
-            caption = _bot.app.get_caption_name(node.chat_id, message.media_group_id)
+            caption = _current_bot().app.get_caption_name(node.chat_id, message.media_group_id)
         set_meta_data(meta_data, message, caption)
-        _bot.filter.set_meta_data(meta_data)
-        if not _bot.filter.exec(node.download_filter):
+        _current_bot().filter.set_meta_data(meta_data)
+        if not _current_bot().filter.exec(node.download_filter):
             forward_ret = ForwardStatus.SkipForward
             if message.media_group_id:
                 node.upload_status[message.id] = UploadStatus.SkipUpload
-                await proc_cache_forward(_bot.client, node, message, False)
+                await proc_cache_forward(_current_bot().client, node, message, False)
             await report_bot_forward_status(client, node, forward_ret)
             return
 
     await upload_telegram_chat_message(
-        _bot.client, node.upload_user, _bot.app, node, message
+        _current_bot().client, node.upload_user, _current_bot().app, node, message
     )
 
 
@@ -1150,9 +1768,7 @@ async def forward_msg(node: TaskNode, message_id: int):
     chat_download_config.last_read_message_id = message_id
     chat_download_config.download_filter = node.download_filter  # type: ignore
 
-    await _bot.download_chat_task(
-        _bot.client, chat_download_config, node
-    )
+    await _current_bot().download_chat_task(_current_bot().client, chat_download_config, node)
 
 
 async def set_listen_forward_msg(
@@ -1195,11 +1811,11 @@ async def set_listen_forward_msg(
     if not node:
         return
 
-    if node.chat_id in _bot.listen_forward_chat:
-        _bot.remove_task_node(_bot.listen_forward_chat[node.chat_id].task_id)
+    if node.chat_id in _current_bot().listen_forward_chat:
+        _current_bot().remove_task_node(_current_bot().listen_forward_chat[node.chat_id].task_id)
 
     node.is_running = True
-    _bot.listen_forward_chat[node.chat_id] = node
+    _current_bot().listen_forward_chat[node.chat_id] = node
 
 
 async def listen_forward_msg(client: pyrogram.Client, message: pyrogram.types.Message):
@@ -1212,15 +1828,18 @@ async def listen_forward_msg(client: pyrogram.Client, message: pyrogram.types.Me
         message (pyrogram.types.Message): The message to be forwarded.
     """
 
-    if message.chat and message.chat.id in _bot.listen_forward_chat:
-        node = _bot.listen_forward_chat[message.chat.id]
+    owner = _current_bot().runtime_owner
+    if owner and not owner._accepts_work(owner._generation):
+        return
+    if message.chat and message.chat.id in _current_bot().listen_forward_chat:
+        node = _current_bot().listen_forward_chat[message.chat.id]
 
         # TODO: fix run time change protected content
         if not node.has_protected_content:
             await forward_normal_content(client, node, message)
             await report_bot_status(client, node, immediate_reply=True)
         else:
-            await _bot.add_download_task(
+            await _current_bot().add_download_task(
                 message,
                 node,
             )
@@ -1231,8 +1850,8 @@ async def stop(client: pyrogram.Client, message: pyrogram.types.Message):
     removed_files = 0
     removed_dirs = 0
     cleanup_paths = []
-    if _bot.app:
-        cleanup_paths.append(os.path.join(_bot.app.save_path, "temp"))
+    if _current_bot().app:
+        cleanup_paths.append(os.path.join(_current_bot().app.save_path, "temp"))
     for root in cleanup_paths:
         if not root or not os.path.isdir(root):
             continue
@@ -1288,7 +1907,7 @@ async def stop_task(
     if query.data == queryHandler:
         buttons: List[InlineKeyboardButton] = []
         temp_buttons: List[InlineKeyboardButton] = []
-        for key, value in _bot.task_node.copy().items():
+        for key, value in _current_bot().task_node.copy().items():
             if not value.is_finish() and value.task_type is task_type:
                 if len(temp_buttons) == 3:
                     buttons.append(temp_buttons)
@@ -1329,7 +1948,7 @@ async def stop_task(
             query.message.id,
             f"{_t('Stop')} {_t(task_type.name)}...",
         )
-        _bot.stop_task(task_id)
+        _current_bot().stop_task(task_id)
 
 
 async def on_query_handler(

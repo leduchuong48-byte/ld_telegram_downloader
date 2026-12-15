@@ -1,6 +1,8 @@
 """Pyrogram ext"""
 
 import asyncio
+import inspect
+from contextlib import aclosing
 import os
 import random
 import secrets
@@ -39,6 +41,10 @@ from module.app import (
 from module.download_stat import get_download_result
 from module.language import Language, _t
 from module.send_media_group_v2 import cache_media, send_media_group_v2
+from module.task_runtime import (
+    OperationDeadlineExceeded, UnresponsiveOperation, run_with_timeout, cancel_and_wait,
+)
+from module.transfer_events import active_transfer, transfer_attempt
 from utils.format import (
     create_progress_bar,
     extract_info_from_link,
@@ -70,17 +76,6 @@ def _calc_backoff_seconds(base_seconds: float, attempt: int) -> float:
     exp_seconds = base_seconds * (2 ** max(0, attempt - 1))
     jitter = random.uniform(0.0, max(1.0, base_seconds * 0.25))
     return exp_seconds + jitter
-
-
-async def _run_with_timeout(coro, timeout: int, stop_fn=None, desc: str = ""):
-    """Wrap coroutine with timeout and optional stop call"""
-    try:
-        return await asyncio.wait_for(coro, timeout=timeout)
-    except asyncio.TimeoutError:
-        if stop_fn:
-            stop_fn()
-        logger.error(f"{desc} timeout after {timeout}s")
-        raise
 
 
 def reset_download_cache():
@@ -254,6 +249,8 @@ async def download_thumbnail(
                     f" bytes, actual {thumbnail.file_size}: {thumbnail_file}"
                 )
 
+            except UnresponsiveOperation:
+                raise
             except Exception as e:
                 if attempt == max_attempts:
                     logger.exception(
@@ -287,8 +284,8 @@ async def upload_telegram_chat(
     if node.upload_telegram_chat_id:
         if download_status is DownloadStatus.SkipDownload and message.media:
             if message.media_group_id:
-                await proc_cache_forward(client, node, message, True)
-            return
+                return await proc_cache_forward(client, node, message, True)
+            return ForwardStatus.SkipForward
 
         if download_status is DownloadStatus.SuccessDownload or (
             download_status is DownloadStatus.SkipDownload and not message.media
@@ -303,26 +300,31 @@ async def upload_telegram_chat(
                     message,
                     file_name,
                 )
+            except (UnresponsiveOperation, TimeoutError, OSError, pyrogram.StopTransmission):
+                raise
             except Exception as e:
-                logger.exception(f"Upload file {file_name} error: {e}")
+                logger.warning(
+                    "Upload failed task_id={} error_type={}",
+                    node.task_id,
+                    type(e).__name__,
+                )
             finally:
                 should_remove_file = False
                 if file_name:
-                    if node.task_type in (
-                        TaskType.Forward,
-                        TaskType.ListenForward,
-                    ):
-                        should_remove_file = True
-                    elif app.after_upload_telegram_delete and forward_status in (
+                    if forward_status in (
                         ForwardStatus.SuccessForward,
                         ForwardStatus.CacheForward,
                     ):
-                        should_remove_file = True
+                        should_remove_file = (
+                            node.task_type in (TaskType.Forward, TaskType.ListenForward)
+                            or app.after_upload_telegram_delete
+                        )
                 if should_remove_file:
                     try:
                         os.remove(file_name)
                     except FileNotFoundError:
                         pass
+            return forward_status
 
             # forward text
             # FIXME: fix upload text
@@ -334,6 +336,7 @@ async def upload_telegram_chat(
             #     await upload_telegram_chat(
             #         client, app, node.upload_telegram_chat_id, message, file_name
             #     )
+    return ForwardStatus.SkipForward
 
 
 async def upload_telegram_chat_message(
@@ -364,21 +367,9 @@ async def upload_telegram_chat_message(
                 wait_err.value,
                 wait_seconds,
             )
-        except (asyncio.TimeoutError, TimeoutError, OSError, ConnectionError) as e:
-            # Transient connection/timeout errors — retry
-            wait_seconds = _calc_backoff_seconds(max(2, app.flood_wait_extra), attempt)
-            logger.warning(
-                "Upload Message[{}]: {} (attempt {}/{}), retry in {:.1f}s",
-                message.id,
-                type(e).__name__,
-                attempt,
-                max_attempts,
-                wait_seconds,
-            )
-            await asyncio.sleep(wait_seconds)
-            if attempt == max_attempts:
-                return ForwardStatus.FailedForward
-            continue
+        except (UnresponsiveOperation, TimeoutError, OSError, pyrogram.StopTransmission) as exc:
+            node.last_download_reason = f"Telegram delivery uncertain: {type(exc).__name__}. Verify destination before retry."
+            raise
         except Exception as e:
             if FILE_PART_MISSING and isinstance(e, FILE_PART_MISSING):
                 _reset_media_group_cache(node, message.media_group_id)
@@ -392,7 +383,9 @@ async def upload_telegram_chat_message(
                 )
                 await asyncio.sleep(wait_seconds)
                 continue
-            logger.exception(f"Upload file {file_name} error: {e}")
+            logger.warning(
+                "Upload failed task_id={} error_type={}", node.task_id, type(e).__name__
+            )
             return ForwardStatus.FailedForward
 
     if forward_status != ForwardStatus.CacheForward:
@@ -401,7 +394,36 @@ async def upload_telegram_chat_message(
 
 
 # pylint: disable=R0912
+class UploadUnconfirmed(OSError):
+    """The send returned without an acknowledgment."""
+
+
+async def upload_media_attempt(operation, app, node, message_ids, paths):
+    """Use one bounded deadline for a single message or a media group."""
+    size = sum(os.path.getsize(path) for path in paths if path and os.path.isfile(path))
+    with transfer_attempt(node, "upload", message_ids, size, upload_paths=paths):
+        result = await run_with_timeout(
+            operation(), app.upload_timeout,
+            pending=getattr(app, "unresponsive_operations", None),
+            deadline_error=OperationDeadlineExceeded,
+        )
+        if result is None:
+            raise UploadUnconfirmed("Upload returned without confirmation")
+        return result
+
+
 async def _upload_signal_message(
+    client, upload_user, app, node, destination, message, file_name, caption=None
+):
+    return await upload_media_attempt(
+        lambda: _send_single_media(
+            client, upload_user, app, node, destination, message, file_name, caption
+        ),
+        app, node, [message.id], (file_name,),
+    )
+
+
+async def _send_single_media(
     client: pyrogram.Client,
     upload_user: pyrogram.Client,
     app: Application,
@@ -435,187 +457,138 @@ async def _upload_signal_message(
             # TODO: add more log when upload video more than 2000MB failed
             # Send video to the destination chat
             if node.reply_to_message:
-                await _run_with_timeout(
-                    node.reply_to_message.reply_video(
-                        file_name,
-                        caption=caption,
-                        message_thread_id=node.topic_id,
-                        thumb=thumbnail_file,
-                        width=message.video.width,
-                        height=message.video.height,
-                        duration=message.video.duration,
-                        parse_mode=pyrogram.enums.ParseMode.HTML,
-                    ),
-                    timeout=app.upload_timeout,
-                    stop_fn=upload_user.stop_transmission,
-                    desc=f"Upload video {ui_file_name}",
+                return await node.reply_to_message.reply_video(
+                    file_name,
+                    caption=caption,
+                    message_thread_id=node.topic_id,
+                    thumb=thumbnail_file,
+                    width=message.video.width,
+                    height=message.video.height,
+                    duration=message.video.duration,
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
                 )
             else:
-                await _run_with_timeout(
-                    upload_user.send_video(
-                        upload_telegram_chat_id,
-                        file_name,
-                        thumb=thumbnail_file,
-                        width=message.video.width,
-                        height=message.video.height,
-                        duration=message.video.duration,
-                        caption=caption,
-                        parse_mode=pyrogram.enums.ParseMode.HTML,
-                        progress=update_upload_stat,
-                        progress_args=(
-                            message.id,
-                            ui_file_name,
-                            time.time(),
-                            node,
-                            upload_user,
-                        ),
-                        message_thread_id=node.topic_id,
+                return await upload_user.send_video(
+                    upload_telegram_chat_id,
+                    file_name,
+                    thumb=thumbnail_file,
+                    width=message.video.width,
+                    height=message.video.height,
+                    duration=message.video.duration,
+                    caption=caption,
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                    progress=update_upload_stat,
+                    progress_args=(
+                        message.id,
+                        ui_file_name,
+                        time.time(),
+                        node,
+                        upload_user,
                     ),
-                    timeout=app.upload_timeout,
-                    stop_fn=upload_user.stop_transmission,
-                    desc=f"Upload video {ui_file_name}",
+                    message_thread_id=node.topic_id,
                 )
-        except Exception as e:
-            raise e
         finally:
             if thumbnail_file:
-                os.remove(str(thumbnail_file))
+                try:
+                    os.remove(thumbnail_file)
+                except FileNotFoundError:
+                    pass
 
     elif message.photo:
         if node.reply_to_message:
-            await _run_with_timeout(
-                node.reply_to_message.reply_photo(
-                    file_name,
-                    caption=caption,
-                    message_thread_id=node.topic_id,
-                ),
-                timeout=app.upload_timeout,
-                stop_fn=upload_user.stop_transmission,
-                desc=f"Upload photo {ui_file_name}",
+            return await node.reply_to_message.reply_photo(
+                file_name,
+                caption=caption,
+                message_thread_id=node.topic_id,
             )
         else:
-            await _run_with_timeout(
-                upload_user.send_photo(
-                    upload_telegram_chat_id,
-                    file_name,
-                    caption=caption,
-                    progress=update_upload_stat,
-                    progress_args=(
-                        message.id,
-                        ui_file_name,
-                        time.time(),
-                        node,
-                        upload_user,
-                    ),
-                    message_thread_id=node.topic_id,
+            return await upload_user.send_photo(
+                upload_telegram_chat_id,
+                file_name,
+                caption=caption,
+                progress=update_upload_stat,
+                progress_args=(
+                    message.id,
+                    ui_file_name,
+                    time.time(),
+                    node,
+                    upload_user,
                 ),
-                timeout=app.upload_timeout,
-                stop_fn=upload_user.stop_transmission,
-                desc=f"Upload photo {ui_file_name}",
+                message_thread_id=node.topic_id,
             )
     elif message.document:
         if node.reply_to_message:
-            await _run_with_timeout(
-                node.reply_to_message.reply_document(
-                    file_name,
-                    caption=caption,
-                    message_thread_id=node.topic_id,
-                ),
-                timeout=app.upload_timeout,
-                stop_fn=upload_user.stop_transmission,
-                desc=f"Upload document {ui_file_name}",
+            return await node.reply_to_message.reply_document(
+                file_name,
+                caption=caption,
+                message_thread_id=node.topic_id,
             )
         else:
-            await _run_with_timeout(
-                upload_user.send_document(
-                    upload_telegram_chat_id,
-                    file_name,
-                    caption=caption,
-                    progress=update_upload_stat,
-                    progress_args=(
-                        message.id,
-                        ui_file_name,
-                        time.time(),
-                        node,
-                        upload_user,
-                    ),
-                    message_thread_id=node.topic_id,
+            return await upload_user.send_document(
+                upload_telegram_chat_id,
+                file_name,
+                caption=caption,
+                progress=update_upload_stat,
+                progress_args=(
+                    message.id,
+                    ui_file_name,
+                    time.time(),
+                    node,
+                    upload_user,
                 ),
-                timeout=app.upload_timeout,
-                stop_fn=upload_user.stop_transmission,
-                desc=f"Upload document {ui_file_name}",
+                message_thread_id=node.topic_id,
             )
     elif message.voice:
         if node.reply_to_message:
-            await _run_with_timeout(
-                node.reply_to_message.reply_voice(
-                    file_name,
-                    caption=caption,
-                    message_thread_id=node.topic_id,
-                ),
-                timeout=app.upload_timeout,
-                stop_fn=upload_user.stop_transmission,
-                desc=f"Upload voice {ui_file_name}",
+            return await node.reply_to_message.reply_voice(
+                file_name,
+                caption=caption,
+                message_thread_id=node.topic_id,
             )
         else:
-            await _run_with_timeout(
-                upload_user.send_voice(
-                    upload_telegram_chat_id,
-                    file_name,
-                    caption=caption,
-                    progress=update_upload_stat,
-                    progress_args=(
-                        message.id,
-                        ui_file_name,
-                        time.time(),
-                        node,
-                        upload_user,
-                    ),
-                    message_thread_id=node.topic_id,
+            return await upload_user.send_voice(
+                upload_telegram_chat_id,
+                file_name,
+                caption=caption,
+                progress=update_upload_stat,
+                progress_args=(
+                    message.id,
+                    ui_file_name,
+                    time.time(),
+                    node,
+                    upload_user,
                 ),
-                timeout=app.upload_timeout,
-                stop_fn=upload_user.stop_transmission,
-                desc=f"Upload voice {ui_file_name}",
+                message_thread_id=node.topic_id,
             )
     elif message.video_note:
         if node.reply_to_message:
-            await _run_with_timeout(
-                node.reply_to_message.reply_video_note(
-                    file_name,
-                    caption=caption,
-                    message_thread_id=node.topic_id,
-                ),
-                timeout=app.upload_timeout,
-                stop_fn=upload_user.stop_transmission,
-                desc=f"Upload video note {ui_file_name}",
+            return await node.reply_to_message.reply_video_note(
+                file_name,
+                caption=caption,
+                message_thread_id=node.topic_id,
             )
         else:
-            await _run_with_timeout(
-                upload_user.send_video_note(
-                    upload_telegram_chat_id,
-                    file_name,
-                    caption=caption,
-                    progress=update_upload_stat,
-                    progress_args=(
-                        message.id,
-                        ui_file_name,
-                        time.time(),
-                        node,
-                        upload_user,
-                    ),
-                    message_thread_id=node.topic_id,
+            return await upload_user.send_video_note(
+                upload_telegram_chat_id,
+                file_name,
+                caption=caption,
+                progress=update_upload_stat,
+                progress_args=(
+                    message.id,
+                    ui_file_name,
+                    time.time(),
+                    node,
+                    upload_user,
                 ),
-                timeout=app.upload_timeout,
-                stop_fn=upload_user.stop_transmission,
-                desc=f"Upload video note {ui_file_name}",
+                message_thread_id=node.topic_id,
             )
     elif message.text:
         if node.reply_to_message:
-            await node.reply_to_message.reply(
+            return await node.reply_to_message.reply(
                 message.text, message_thread_id=node.topic_id
             )
         else:
-            await upload_user.send_message(
+            return await upload_user.send_message(
                 upload_telegram_chat_id,
                 message.text,
                 message_thread_id=node.topic_id,
@@ -671,9 +644,8 @@ async def _upload_telegram_chat_message(
         caption = caption[:max_caption_length]
 
     if not node.has_protected_content:
-        # Non-protected: three-tier fallback with timeout protection.
-        # Each API call is wrapped in asyncio.wait_for to prevent
-        # indefinite hangs when the MTProto connection drops.
+        # Copy is safe only after a definite forward rejection. A transport
+        # timeout may already have delivered the message and must not replay it.
         _API_TIMEOUT = 30  # seconds
 
         # Tier 1: Direct forward
@@ -687,17 +659,13 @@ async def _upload_telegram_chat_message(
                 timeout=_API_TIMEOUT,
             )
             return ForwardStatus.SuccessForward
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Forward msg {} timed out ({}s), trying copy_message",
-                message.id,
-                _API_TIMEOUT,
-            )
+        except (TimeoutError, OSError, *FLOOD_WAIT_EXCEPTIONS):
+            raise
         except Exception as fwd_err:
             logger.debug(
                 "Forward msg {} failed ({}), trying copy_message",
                 message.id,
-                fwd_err,
+                type(fwd_err).__name__,
             )
 
         # Tier 2: Copy message
@@ -711,16 +679,13 @@ async def _upload_telegram_chat_message(
                 timeout=_API_TIMEOUT,
             )
             return ForwardStatus.SuccessForward
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Copy msg {} timed out ({}s), skipping", message.id, _API_TIMEOUT
-            )
-            return ForwardStatus.FailedForward
+        except (TimeoutError, OSError, *FLOOD_WAIT_EXCEPTIONS):
+            raise
         except Exception as copy_err:
             logger.warning(
                 "Copy msg {} also failed ({}), skipping",
                 message.id,
-                copy_err,
+                type(copy_err).__name__,
             )
             return ForwardStatus.FailedForward
     else:
@@ -800,11 +765,13 @@ async def _forward_media_group_direct(
         )
         node.stat_forward(ForwardStatus.SuccessForward, len(msg_ids))
         return ForwardStatus.CacheForward
+    except (TimeoutError, OSError, *FLOOD_WAIT_EXCEPTIONS):
+        raise
     except Exception as fwd_err:
         logger.debug(
             "Forward media group {} failed ({}), trying copy",
             message.media_group_id,
-            fwd_err,
+            type(fwd_err).__name__,
         )
 
     # Tier 2: copy one by one
@@ -817,8 +784,12 @@ async def _forward_media_group_direct(
                 message_id=mid,
             )
             ok_count += 1
+        except (TimeoutError, OSError, *FLOOD_WAIT_EXCEPTIONS):
+            raise
         except Exception as copy_err:
-            logger.warning("Copy media group msg {} failed: {}", mid, copy_err)
+            logger.warning(
+                "Copy media group msg {} failed: {}", mid, type(copy_err).__name__
+            )
             node.stat_forward(ForwardStatus.FailedForward)
 
     if ok_count:
@@ -905,6 +876,8 @@ async def forward_multi_media(
                     client,
                 ),
             )
+        except UnresponsiveOperation:
+            raise
         except Exception as e:
             if isinstance(e, FLOOD_WAIT_EXCEPTIONS):
                 logger.warning(
@@ -920,7 +893,11 @@ async def forward_multi_media(
                     message.id,
                 )
                 raise
-            logger.exception(f"{e}")
+            logger.warning(
+                "Media cache upload failed task_id={} error_type={}",
+                node.task_id,
+                type(e).__name__,
+            )
             node.upload_status[message.id] = UploadStatus.FailedUpload
         finally:
             if file_name and message.video and media_obj.thumb:
@@ -1008,14 +985,25 @@ def record_download_status(func):
         file_formats: dict,
         node: TaskNode,
     ):
-        if _download_cache[(node.chat_id, message.id)] is DownloadStatus.Downloading:
+        cache_key = (getattr(client, "name", ""), node.chat_id, message.id)
+        if _download_cache[cache_key] is DownloadStatus.Downloading:
             return DownloadStatus.Downloading, None
 
-        _download_cache[(node.chat_id, message.id)] = DownloadStatus.Downloading
+        _download_cache[cache_key] = DownloadStatus.Downloading
 
-        status, file_name = await func(client, message, media_types, file_formats, node)
+        try:
+            status, file_name = await func(
+                client, message, media_types, file_formats, node
+            )
+        except BaseException:
+            _download_cache[cache_key] = DownloadStatus.FailedDownload
+            raise
 
-        _download_cache[(node.chat_id, message.id)] = status
+        if status is DownloadStatus.Downloading:
+            # The partial is owned by a task under a different cache key.
+            _download_cache.store.pop(cache_key, None)
+        else:
+            _download_cache[cache_key] = status
 
         return status, file_name
 
@@ -1045,17 +1033,38 @@ async def report_bot_download_status(
     if node.reply_message_id and node.bot:
         terminal_msg = None
         if download_status is DownloadStatus.SkipDownload:
-            terminal_msg = f"Skip confirmed. task id: {node.task_id}"
+            reason = node.last_download_reason
+            terminal_msg = (
+                f"Skipped. {reason or 'No downloadable media.'} task id: {node.task_id}"
+            )
         elif download_status is DownloadStatus.SuccessDownload:
             terminal_msg = f"Completed. task id: {node.task_id}"
         elif download_status is DownloadStatus.FailedDownload:
-            terminal_msg = f"Failed. task id: {node.task_id}"
-        if terminal_msg:
-            await client.send_message(
-                node.from_user_id,
-                terminal_msg,
-                reply_to_message_id=node.reply_message_id,
+            reason = node.last_download_reason
+            terminal_msg = (
+                f"Failed. {reason or 'Download failed.'} task id: {node.task_id}"
             )
+        if terminal_msg:
+            app = getattr(node, "application", None)
+            timeout = getattr(app, "notification_timeout", 10)
+            try:
+                await run_with_timeout(
+                    client.send_message(
+                        getattr(node, "reply_chat_id", None) or node.from_user_id,
+                        terminal_msg,
+                        reply_to_message_id=node.reply_message_id,
+                    ),
+                    timeout=timeout,
+                    pending=getattr(app, "unresponsive_operations", None),
+                )
+            except UnresponsiveOperation:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Bot completion notification failed task_id={} error_type={}",
+                    node.task_id,
+                    type(exc).__name__,
+                )
 
 
 async def report_bot_forward_status(
@@ -1084,10 +1093,22 @@ async def report_bot_status(
     immediate_reply=False,
 ):
     """see _report_bot_status"""
+    app = getattr(node, "application", None)
+    timeout = getattr(app, "notification_timeout", 10)
     try:
-        return await _report_bot_status(client, node, immediate_reply)
+        return await run_with_timeout(
+            _report_bot_status(client, node, immediate_reply),
+            timeout=timeout,
+            pending=getattr(app, "unresponsive_operations", None),
+        )
+    except UnresponsiveOperation:
+        raise
     except Exception as e:
-        logger.debug(f"{e}")
+        logger.warning(
+            "Bot status notification failed task_id={} error_type={}",
+            node.task_id,
+            type(e).__name__,
+        )
 
 
 def build_bot_status_message(node: TaskNode) -> str:
@@ -1145,7 +1166,9 @@ def build_bot_status_message(node: TaskNode) -> str:
             )
 
         if download_result_str:
-            download_result_str = f"\n📥 {_t('Download Progresses')}:\n" + download_result_str
+            download_result_str = (
+                f"\n📥 {_t('Download Progresses')}:\n" + download_result_str
+            )
 
     upload_result_str = ""
     for idx, value in node.upload_stat_dict.items():
@@ -1230,7 +1253,12 @@ def set_max_concurrent_transmissions(
         client.get_file_semaphore = asyncio.Semaphore(max_download_transmissions)
 
 
-async def fetch_message(client: pyrogram.Client, message: pyrogram.types.Message):
+async def fetch_message(
+    client: pyrogram.Client,
+    message: pyrogram.types.Message,
+    timeout: float = 35,
+    pending=None,
+):
     """
     This function retrieves a message from a specified chat using the Pyrogram library.
      Args:
@@ -1238,10 +1266,14 @@ async def fetch_message(client: pyrogram.Client, message: pyrogram.types.Message
         message (pyrogram.types.Message): A message instance returned from Pyrogram.
      Returns:
         pyrogram.types.Message: A message object retrieved from the specified chat.
+
+    The deadline covers the entire lookup, including transport send. Unfinished
+    cancellation is retained in the caller's pending quarantine set.
     """
-    return await client.get_messages(
-        chat_id=message.chat.id,
-        message_ids=message.id,
+    return await run_with_timeout(
+        client.get_messages(chat_id=message.chat.id, message_ids=message.id),
+        timeout=timeout,
+        pending=pending,
     )
 
 
@@ -1369,13 +1401,14 @@ def set_meta_data(
 
 
 async def parse_link(client: pyrogram.Client, link_str: str):
-    """Parse link"""
+    """Compatibility tuple; resolve comments through their original channel post."""
     link = extract_info_from_link(link_str)
     if link.comment_id:
-        chat = await client.get_chat(link.group_id)
-        if chat:
-            return chat.linked_chat.id, link.comment_id, link.topic_id
+        from module.telegram_links import discussion, get_chat
 
+        channel = await get_chat(client, link.group_id)
+        peer, _ = await discussion(client, channel, link.post_id)
+        return peer, link.comment_id, None
     return link.group_id, link.post_id, link.topic_id
 
 
@@ -1463,6 +1496,29 @@ async def update_upload_stat(
 class HookSession(pyrogram.session.Session):
     """Hook Session"""
 
+    async def stop(self):
+        if not getattr(self.client, "managed_recovery", False):
+            return await super().stop()
+        # The upstream stop waits for ping before closing the underlying socket.
+        # A blocked send can keep that ping alive. Close first, then drain.
+        self.is_started.clear()
+        self.stored_msg_ids.clear()
+        self.ping_task_event.set()
+        if getattr(self, "connection", None):
+            await self.connection.close()
+        tasks = {task for task in (self.ping_task, self.recv_task) if task}
+        if await cancel_and_wait(tasks, 2):
+            raise UnresponsiveOperation("MTProto session tasks did not stop")
+        self.ping_task_event.clear()
+
+    async def restart(self):
+        if getattr(self.client, "managed_recovery", False):
+            # The account supervisor owns reconnects. Pyrogram schedules this
+            # callback on transport errors, including during socket teardown.
+            self.is_started.clear()
+            return
+        await super().restart()
+
     def start_timeout(self: pyrogram.session.Session, start_timeout: int):
         """
         Set the start timeout for the session.
@@ -1491,6 +1547,35 @@ class HookClient(pyrogram.Client):
             kwargs.pop("start_timeout")
 
         super().__init__(name, **kwargs)
+
+    async def get_file(self, *args, **kwargs):
+        # Pyrogram's handle_download converts this stop to a None return.
+        attempt = active_transfer.get()
+        async with aclosing(super().get_file(*args, **kwargs)) as chunks:
+            try:
+                async for chunk in chunks:
+                    yield chunk
+            except pyrogram.StopTransmission as exc:
+                if attempt:
+                    attempt.source_error = exc
+                raise
+
+    async def save_file(
+        self, path, file_id=None, file_part=0, progress=None, progress_args=()
+    ):
+        attempt = active_transfer.get()
+        if attempt and isinstance(path, str) and path in attempt.upload_paths:
+            original_progress = progress
+
+            async def observe_upload(current, total, *args):
+                attempt.progress(current, path)
+                if inspect.iscoroutinefunction(original_progress):
+                    await original_progress(current, total, *args)
+                elif original_progress:
+                    await asyncio.to_thread(original_progress, current, total, *args)
+
+            progress = observe_upload
+        return await super().save_file(path, file_id, file_part, progress, progress_args)
 
     async def connect(
         self,
@@ -1525,9 +1610,12 @@ class HookClient(pyrogram.Client):
 
         return bool(await self.storage.user_id())
 
-    async def start(self):
+    async def start(self, *, require_authorized=False):
         """
         Starts the client by performing necessary initialization steps.
+
+        Services use require_authorized=True to reject expired sessions without
+        entering interactive phone-code/password authorization.
 
         Returns:
             The initialized client instance.
@@ -1536,6 +1624,10 @@ class HookClient(pyrogram.Client):
 
         try:
             if not is_authorized:
+                if require_authorized:
+                    raise pyrogram.errors.Unauthorized(
+                        "Stored session is not authorized"
+                    )
                 await self.authorize()
 
             if not await self.storage.is_bot() and self.takeout:

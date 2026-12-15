@@ -1,1 +1,1 @@
-⚡ Lightweight Self-hosted NAS Telegram downloader with full WebUI + Bot workflow, ARM64 ready.
+多账号 Telegram 媒体下载器，支持 WebUI、Bot 控制、话题与评论区批量下载、断点续传与受监督账号恢复。

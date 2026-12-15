@@ -240,6 +240,17 @@
         </div>
       </details>
 
+      <details class="accordion" open>
+        <summary>Telegram 信任用户</summary>
+        <div class="section">
+          <div class="field">
+            <label class="label" for="allowedUserIds">允许使用此账号 Bot 的 Telegram 用户 ID</label>
+            <textarea id="allowedUserIds" class="input" rows="3" placeholder="123456789&#10;987654321" aria-describedby="trustedUsersHint"></textarea>
+          </div>
+          <p id="trustedUsersHint" class="subtitle">填写正整数用户 ID，用逗号、空格或换行分隔。保存后立即生效，删除 ID 可撤销授权；留空仅允许账号本人。信任用户可通过此 Bot 使用该账号的下载、转发等功能。账号本人始终保留权限。</p>
+        </div>
+      </details>
+
       <details class="accordion">
         <summary>文件格式</summary>
         <div class="section grid">
@@ -563,6 +574,7 @@
         setVal('enableDownloadTxt', cfg.enable_download_txt);
         setVal('language', cfg.language || 'EN');
         setVal('botToken', cfg.bot_token);
+        setVal('allowedUserIds', (cfg.allowed_user_ids || []).join('\n'));
       }
 
       function buildPayload() {
@@ -601,7 +613,8 @@
           hide_file_name: getVal('hideFileName'),
           enable_download_txt: getVal('enableDownloadTxt'),
           language: getVal('language'),
-          bot_token: getVal('botToken').trim()
+          bot_token: getVal('botToken').trim(),
+          allowed_user_ids: getVal('allowedUserIds').trim()
         };
       }
 

@@ -1,19 +1,21 @@
 services:
   ld_telegram_downloader:
-    image: ld_telegram_downloader:3.3
-    build: .
-    container_name: tgdownloader_aitrans
+    image: leduchuong/ld_tg_downloader:3.7.4
+    stop_grace_period: 40s
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tgdownloader
     ports:
       - "5000:5000"
-    #environment:
-    #  - http_proxy=http://192.168.101.30:10811
-    #  - https_proxy=http://192.168.101.30:10811
+    # Optional HTTP/HTTPS proxy:
+    # environment:
+    #   - http_proxy=http://proxy.example.com:8080
+    #   - https_proxy=http://proxy.example.com:8080
     volumes:
-      - "/vol1/1000/media/素材/tg:/app/downloads/"
-
-      # Rclone
-      - "$HOME/.config/rclone/:$HOME/.config/rclone/"
-
+      - "./downloads:/app/downloads/"
+      # Optional Rclone config:
+      # - "./rclone:/app/.config/rclone/"
       - "./config.yaml:/app/config.yaml"
       - "./data.yaml:/app/data.yaml"
       - "./log/:/app/log/"

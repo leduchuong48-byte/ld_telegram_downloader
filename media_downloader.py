@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import shutil
+import signal
 import time
 from typing import List, Optional, Tuple, Union
 
@@ -16,11 +17,17 @@ from module.app import (
     Application,
     ChatDownloadConfig,
     DownloadStatus,
+    ForwardStatus,
     TaskNode,
     TaskType,
+    UploadStatus,
 )
 from module.bot import start_download_bot, stop_download_bot
-from module.download_stat import update_download_status
+from module.download_stat import (
+    DownloadState,
+    get_download_state,
+    update_download_status,
+)
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
 from module.pyrogram_extension import (
@@ -35,6 +42,17 @@ from module.pyrogram_extension import (
     update_cloud_upload_stat,
     upload_telegram_chat,
 )
+from module.resumable_download import (
+    DownloadSizeMismatch,
+    PartialInUse,
+    download_partial,
+    partial_path,
+)
+from module.task_runtime import (
+    OperationDeadlineExceeded, UnresponsiveOperation, run_with_timeout,
+)
+from module.transfer_events import transfer_attempt
+from module.telegram_links import describe_error
 from module.web import init_web
 from utils.file_management import cleanup_dir_by_freeing, get_dir_size
 from utils.format import truncate_filename, validate_title
@@ -74,6 +92,30 @@ logging.getLogger("pyrogram.client").addFilter(LogFilter())
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
 
 
+class DownloadDeadlineExceeded(TimeoutError):
+    """The entire media attempt exhausted its time budget."""
+
+
+class DownloadRPCTimeout(TimeoutError):
+    """The file RPC itself timed out."""
+
+
+class DownloadPaused(RuntimeError):
+    """An operator stopped the current download task."""
+
+
+class DownloadReturnedNoFile(RuntimeError):
+    """The client finished without returning a usable local file."""
+
+
+FILE_REFERENCE_ERRORS = (
+    pyrogram.errors.FileReferenceEmpty,
+    pyrogram.errors.FileReferenceExpired,
+    pyrogram.errors.FileReferenceInvalid,
+    pyrogram.errors.FilerefUpgradeNeeded,
+)
+
+
 def _check_download_finish(media_size: int, download_path: str, ui_file_name: str):
     """Check download task if finish
 
@@ -97,7 +139,7 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
             f"{media_size}, {_t('file name')}: {ui_file_name}"
         )
         os.remove(download_path)
-        raise pyrogram.errors.exceptions.bad_request_400.BadRequest()
+        raise DownloadSizeMismatch(f"Received {download_size} of {media_size} bytes")
 
 
 def _move_to_download_path(temp_download_path: str, download_path: str):
@@ -194,6 +236,9 @@ def _is_exist(file_path: str) -> bool:
 
 def _get_task_temp_path(node: TaskNode) -> str:
     """Use download temp path for forward tasks."""
+    app = getattr(node, "application", None) or globals()["app"]
+    if getattr(node, "link_temp_base", None):
+        return node.link_temp_base
     if node.task_type in (TaskType.Forward, TaskType.ListenForward):
         return app.forward_temp_path
     return app.temp_save_path
@@ -201,26 +246,31 @@ def _get_task_temp_path(node: TaskNode) -> str:
 
 def _get_task_save_base_path(node: TaskNode) -> str:
     """Get base download path for task."""
+    app = getattr(node, "application", None) or globals()["app"]
+    if getattr(node, "link_save_base", None):
+        return node.link_save_base
     if node.task_type in (TaskType.Forward, TaskType.ListenForward):
         return app.forward_save_path
     return app.save_path
 
 
-def _ensure_forward_dirs():
-    os.makedirs(app.forward_temp_path, exist_ok=True)
-    os.makedirs(app.forward_save_path, exist_ok=True)
+def _ensure_forward_dirs(app_override=None):
+    _app = app_override or app
+    os.makedirs(_app.forward_temp_path, exist_ok=True)
+    os.makedirs(_app.forward_save_path, exist_ok=True)
 
 
-def _maybe_cleanup_forward_dir():
-    if app.forward_max_size <= 0:
+def _maybe_cleanup_forward_dir(app_override=None):
+    _app = app_override or app
+    if _app.forward_max_size <= 0:
         return
-    total_size = get_dir_size(app.forward_save_path)
-    if total_size < app.forward_max_size:
+    total_size = get_dir_size(_app.forward_save_path)
+    if total_size < _app.forward_max_size:
         return
-    target_free = int(app.forward_max_size * 0.3)
+    target_free = int(_app.forward_max_size * 0.3)
     if target_free <= 0:
         return
-    freed = cleanup_dir_by_freeing(app.forward_save_path, target_free)
+    freed = cleanup_dir_by_freeing(_app.forward_save_path, target_free)
     if freed > 0:
         logger.info(
             "forward dir cleanup: freed %s bytes (target %s bytes)",
@@ -236,6 +286,7 @@ async def _get_media_meta(
     _type: str,
     temp_base_dir: Optional[str] = None,
     save_base_dir: Optional[str] = None,
+    app_override: "Application" = None,
 ) -> Tuple[str, str, Optional[str]]:
     """Extract file name and file id from media object.
 
@@ -251,6 +302,7 @@ async def _get_media_meta(
     Tuple[str, str, Optional[str]]
         file_name, file_format
     """
+    app = app_override or globals()["app"]
     if _type in ["audio", "document", "video"]:
         # pylint: disable = C0301
         file_format: Optional[str] = media_obj.mime_type.split("/")[-1]  # type: ignore
@@ -353,15 +405,30 @@ async def add_upload_task(
     node: TaskNode,
     download_status: DownloadStatus,
     file_name: Optional[str],
+    queue_override: Optional[asyncio.Queue] = None,
 ):
     """Add Upload task"""
-    if upload_queue.full():
+    target_queue = upload_queue if queue_override is None else queue_override
+    application = getattr(node, "application", None) or app
+    node.upload_status[message.id] = UploadStatus.Uploading
+    if target_queue.full():
         logger.debug(
             "Upload queue is full (size=%s), waiting to enqueue message %s",
-            upload_queue.qsize(),
+            target_queue.qsize(),
             message.id,
         )
-    await upload_queue.put((message, node, download_status, file_name))
+    try:
+        await run_with_timeout(
+            target_queue.put((message, node, download_status, file_name)),
+            getattr(application, "queue_put_timeout", 30),
+            pending=getattr(application, "unresponsive_operations", None),
+        )
+    except BaseException as exc:
+        node.upload_status[message.id] = UploadStatus.FailedUpload
+        node.last_download_reason = (
+            f"Upload queue submission failed: {type(exc).__name__}."
+        )
+        raise
 
 
 async def save_msg_to_file(
@@ -396,10 +463,12 @@ async def download_task(
     message: pyrogram.types.Message,
     node: TaskNode,
     app_override: "Application" = None,
+    upload_queue_override: Optional[asyncio.Queue] = None,
 ):
     """Download and Forward media"""
 
-    _app = app_override or app
+    _app = app_override or getattr(node, "application", None) or app
+    node.application = _app
 
     download_status, file_name = await download_media(
         client, message, _app.media_types, _app.file_formats, node
@@ -412,20 +481,34 @@ async def download_task(
         _app.set_download_id(node, message.id, download_status)
 
     node.download_status[message.id] = download_status
+    node.last_message_id = message.id
 
     file_size = os.path.getsize(file_name) if file_name else 0
 
-    await report_bot_download_status(
-        node.bot,
-        node,
-        download_status,
-        file_size,
+    needs_upload = (
+        node.upload_telegram_chat_id or _app.cloud_drive_config.enable_upload_file
     )
-    if download_status is DownloadStatus.SkipDownload and node.bot:
-        await report_bot_status(node.bot, node, immediate_reply=True)
-
-    if node.upload_telegram_chat_id or _app.cloud_drive_config.enable_upload_file:
-        await add_upload_task(message, node, download_status, file_name)
+    if needs_upload:
+        node.upload_status[message.id] = UploadStatus.Uploading
+    try:
+        await report_bot_download_status(node.bot, node, download_status, file_size)
+        if download_status is DownloadStatus.SkipDownload and node.bot:
+            await report_bot_status(node.bot, node, immediate_reply=True)
+        if needs_upload:
+            await add_upload_task(
+                message,
+                node,
+                download_status,
+                file_name,
+                queue_override=upload_queue_override,
+            )
+    except BaseException as exc:
+        if needs_upload:
+            node.upload_status[message.id] = UploadStatus.FailedUpload
+            node.last_download_reason = (
+                f"Upload preparation failed: {type(exc).__name__}."
+            )
+        raise
 
 
 async def upload_task(
@@ -434,34 +517,137 @@ async def upload_task(
     node: TaskNode,
     download_status: DownloadStatus,
     file_name: Optional[str],
+    app_override: "Application" = None,
 ):
     """Upload downloaded media to Telegram or cloud drive."""
-    await upload_telegram_chat(
-        client,
-        node.upload_user if node.upload_user else client,
-        app,
-        node,
-        message,
-        download_status,
-        file_name,
-    )
+    _app = app_override or getattr(node, "application", None) or app
+    node.application = _app
+    node.upload_status[message.id] = UploadStatus.Uploading
+    outcome = UploadStatus.FailedUpload
 
-    # rclone upload
-    if (
-        not node.upload_telegram_chat_id
-        and download_status is DownloadStatus.SuccessDownload
-        and file_name
-    ):
-        ui_file_name = file_name
-        if app.hide_file_name:
-            ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
-        if await app.upload_file(
-            file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)
+    async def transfer():
+        forwarded = await upload_telegram_chat(
+            client,
+            node.upload_user if node.upload_user else client,
+            _app,
+            node,
+            message,
+            download_status,
+            file_name,
+        )
+        if node.upload_telegram_chat_id:
+            if forwarded is ForwardStatus.FailedForward:
+                return UploadStatus.FailedUpload
+            return (
+                UploadStatus.SkipUpload
+                if forwarded is ForwardStatus.SkipForward
+                else UploadStatus.SuccessUpload
+            )
+        if download_status is DownloadStatus.SuccessDownload and file_name:
+            ui_file_name = file_name
+            if _app.hide_file_name:
+                ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
+            if await _app.upload_file(
+                file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)
+            ):
+                node.upload_success_count += 1
+                return UploadStatus.SuccessUpload
+            return UploadStatus.FailedUpload
+        return UploadStatus.SkipUpload
+
+    try:
+        outcome = await run_with_timeout(
+            transfer(),
+            getattr(_app, "upload_timeout", 900),
+            pending=getattr(_app, "unresponsive_operations", None),
+            deadline_error=OperationDeadlineExceeded,
+        )
+        if outcome is UploadStatus.FailedUpload:
+            node.last_download_reason = "Upload failed: DeliveryRejected."
+    except BaseException as exc:
+        if node.upload_telegram_chat_id and isinstance(
+            exc, (OSError, pyrogram.StopTransmission)
         ):
-            node.upload_success_count += 1
+            node.last_download_reason = (
+                f"Telegram delivery unconfirmed ({type(exc).__name__}). Verify destination before retry."
+            )
+        elif isinstance(exc, asyncio.CancelledError) and node.is_stop_transmission:
+            node.last_download_reason = "Upload paused by operator."
+        else:
+            node.last_download_reason = f"Upload failed: {type(exc).__name__}."
+        raise
+    finally:
+        node.upload_status[message.id] = outcome
 
 
 # pylint: disable = R0915,R0914
+
+
+class DownloadStalled(TimeoutError):
+    """A started media transfer stopped advancing its byte counter."""
+
+
+async def _download_with_stall_guard(
+    operation, node, message_id, application, *, media_size=0
+):
+    """Bound one transfer attempt; queue wait has only the total deadline.
+
+    Explicit FloodWait escapes this attempt before the caller sleeps. A pause
+    resets the stall clock but does not extend download_timeout.
+    """
+    task = asyncio.ensure_future(operation)
+    deadline = time.monotonic() + application.download_timeout
+    stall_timeout = getattr(application, "download_stall_timeout", 120)
+    pending = getattr(application, "unresponsive_operations", None)
+    progress = getattr(node, "last_transfer_progress", None)
+    if progress is None:
+        progress = node.last_transfer_progress = {}
+    progress.pop(message_id, None)
+    cleanup_attempted = False
+    try:
+        while True:
+            if task.done():
+                return task.result()
+            now = time.monotonic()
+            sample = progress.get(message_id)
+            paused = get_download_state() == DownloadState.StopDownload
+            if paused and sample:
+                progress[message_id] = (sample[0], now)
+            remaining = deadline - now
+            stalled = bool(
+                stall_timeout > 0
+                and sample
+                and (not media_size or sample[0] < media_size)
+                and not paused
+                and now - sample[1] >= stall_timeout
+            )
+            if remaining <= 0 or stalled:
+                cleanup_attempted = True
+                try:
+                    await run_with_timeout(
+                        task, 0, pending=pending, deadline_error=OperationDeadlineExceeded
+                    )
+                except UnresponsiveOperation:
+                    raise
+                except OperationDeadlineExceeded:
+                    if stalled:
+                        raise DownloadStalled(
+                            "Media transfer stopped making progress"
+                        ) from None
+                    raise DownloadDeadlineExceeded("Media download exceeded its deadline") from None
+            interval = min(1.0, max(0.001, remaining))
+            if stall_timeout > 0:
+                interval = min(interval, stall_timeout)
+            await asyncio.wait({task}, timeout=interval)
+    except BaseException:
+        if not task.done() and not cleanup_attempted:
+            try:
+                await run_with_timeout(task, 0, pending=pending)
+            except UnresponsiveOperation:
+                raise
+            except TimeoutError:
+                pass
+        raise
 
 
 @record_download_status
@@ -475,8 +661,10 @@ async def download_media(
     """
     Download media from Telegram.
 
-    Each of the files to download are retried 3 times with a
-    delay of 5 seconds each.
+    Each file has at most three transfer attempts, each bounded by
+    download_timeout. Once a progress callback has arrived, download_stall_timeout
+    additionally bounds time without increasing bytes. Explicit server flood
+    waits happen between attempts and do not count as a transfer stall.
 
     Parameters
     ----------
@@ -506,112 +694,250 @@ async def download_media(
 
     # pylint: disable = R0912
 
+    app = getattr(node, "application", None) or globals()["app"]
     file_name: str = ""
     temp_file_name: Optional[str] = None
     ui_file_name: str = ""
     task_start_time: float = time.time()
+    if not getattr(node, "managed_link_task", False):
+        node.transfer_claimed_at = task_start_time
     media_size = 0
-    _media = None
-    message = await fetch_message(client, message)
-    if node.task_type in (TaskType.Forward, TaskType.ListenForward):
-        _ensure_forward_dirs()
-        _maybe_cleanup_forward_dir()
-    try:
-        for _type in media_types:
-            _media = getattr(message, _type, None)
-            if _media is None:
-                continue
-            file_name, temp_file_name, file_format = await _get_media_meta(
-                node.chat_id,
-                message,
-                _media,
-                _type,
-                temp_base_dir=_get_task_temp_path(node),
-                save_base_dir=_get_task_save_base_path(node),
-            )
-            media_size = getattr(_media, "file_size", 0)
-
-            ui_file_name = file_name
-            if app.hide_file_name:
-                ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
-
-            if _can_download(_type, file_formats, file_format):
-                if _is_exist(file_name):
-                    file_size = os.path.getsize(file_name)
-                    if file_size or file_size == media_size:
-                        logger.info(
-                            f"id={message.id} {ui_file_name} "
-                            f"{_t('already download,download skipped')}.\n"
-                        )
-
-                        return DownloadStatus.SkipDownload, None
-            else:
-                return DownloadStatus.SkipDownload, None
-
-            break
-    except Exception as e:
-        logger.error(
-            f"Message[{message.id}]: "
-            f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
-            exc_info=True,
-        )
-        return DownloadStatus.FailedDownload, None
-    if _media is None:
-        return DownloadStatus.SkipDownload, None
-
     message_id = message.id
-
+    node.download_reasons.pop(message_id, None)
+    rpc_timeout = getattr(app, "rpc_timeout", 35)
+    try:
+        message = await fetch_message(
+            client,
+            message,
+            timeout=rpc_timeout,
+            pending=getattr(app, "unresponsive_operations", None),
+        )
+    except UnresponsiveOperation:
+        raise
+    except Exception as exc:
+        reason = (
+            f"Message lookup timeout after {rpc_timeout}s."
+            if isinstance(exc, asyncio.TimeoutError)
+            else f"Message lookup failed: {type(exc).__name__}."
+        )
+        node.download_reasons[message_id] = node.last_download_reason = reason
+        logger.warning("Message[{}]: {}", message_id, reason)
+        return DownloadStatus.FailedDownload, None
+    if not message or getattr(message, "empty", False):
+        reason = "Source message is deleted or unavailable."
+        node.download_reasons[message_id] = node.last_download_reason = reason
+        return DownloadStatus.SkipDownload, None
+    if node.task_type in (TaskType.Forward, TaskType.ListenForward) and not getattr(
+        node, "managed_link_task", False
+    ):
+        _ensure_forward_dirs(app)
+        _maybe_cleanup_forward_dir(app)
     last_temp_download_path: Optional[str] = None
+    part = None
     for retry in range(3):
+        _media = None
         try:
-            temp_download_path = await asyncio.wait_for(
-                client.download_media(
+            for _type in media_types:
+                _media = getattr(message, _type, None)
+                if _media is None:
+                    continue
+                file_name, temp_file_name, file_format = await _get_media_meta(
+                    node.chat_id,
                     message,
-                    file_name=temp_file_name,
-                    progress=update_download_status,
-                    progress_args=(
-                        message_id,
-                        ui_file_name,
-                        task_start_time,
-                        node,
-                        client,
-                    ),
-                ),
-                timeout=app.download_timeout,
-            )
+                    _media,
+                    _type,
+                    temp_base_dir=_get_task_temp_path(node),
+                    save_base_dir=_get_task_save_base_path(node),
+                    app_override=app,
+                )
+                media_size = getattr(_media, "file_size", 0)
 
-            if temp_download_path and isinstance(temp_download_path, str):
-                last_temp_download_path = temp_download_path
-                _check_download_finish(media_size, temp_download_path, ui_file_name)
-                await asyncio.sleep(0.5)
-                _move_to_download_path(temp_download_path, file_name)
-                if node.task_type in (TaskType.Forward, TaskType.ListenForward):
-                    _maybe_cleanup_forward_dir()
-                # TODO: if not exist file size or media
-                return DownloadStatus.SuccessDownload, file_name
-        except pyrogram.errors.exceptions.bad_request_400.BadRequest:
-            logger.warning(
-                f"Message[{message.id}]: {_t('file reference expired, refetching')}..."
+                ui_file_name = file_name
+                if app.hide_file_name:
+                    ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
+
+                if _can_download(_type, file_formats, file_format):
+                    if retry == 0 and _is_exist(file_name):
+                        file_size = os.path.getsize(file_name)
+                        if file_size == media_size and file_size > 0:
+                            logger.info(
+                                f"id={message.id} {ui_file_name} "
+                                f"{_t('already download,download skipped')}.\n"
+                            )
+                            node.download_reasons[message.id] = "Local file already exists."
+                            node.last_download_reason = node.download_reasons[message.id]
+                            return DownloadStatus.SkipDownload, file_name
+                else:
+                    node.download_reasons[
+                        message.id
+                    ] = "Media type or file format is not enabled."
+                    node.last_download_reason = node.download_reasons[message.id]
+                    return DownloadStatus.SkipDownload, None
+
+                break
+        except Exception as e:
+            node.download_reasons[message.id] = f"Metadata read failed: {type(e).__name__}."
+            node.last_download_reason = node.download_reasons[message.id]
+            logger.error(
+                f"Message[{message.id}]: "
+                f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
+                exc_info=True,
             )
-            await asyncio.sleep(RETRY_TIME_OUT)
-            message = await fetch_message(client, message)
-            if _check_timeout(retry, message.id):
-                # pylint: disable = C0301
+            return DownloadStatus.FailedDownload, None
+        if _media is None:
+            node.download_reasons[
+                message.id
+            ] = "Source message has no configured downloadable media."
+            node.last_download_reason = node.download_reasons[message.id]
+            return DownloadStatus.SkipDownload, None
+
+        try:
+            part = None
+            if callable(getattr(client, "get_file", None)):
+                part = partial_path(
+                    app.temp_save_path,
+                    getattr(node, "transfer_account_id", None) or getattr(client, "name", None),
+                    message,
+                    _type,
+                    _media,
+                )
+            direction = (
+                "fallback_download" if node.task_type in (TaskType.Forward, TaskType.ListenForward)
+                else "download"
+            )
+            with transfer_attempt(node, direction, [message_id], media_size) as attempt:
+                try:
+                    resumed_from = 0
+
+                    async def progress(current, total, *, resume_start=False):
+                        nonlocal resumed_from
+                        if resume_start:
+                            resumed_from = current
+                        try:
+                            await update_download_status(
+                                current, total, message_id, ui_file_name,
+                                task_start_time, node, client, resume_start=resume_start,
+                                received_bytes=current - resumed_from,
+                            )
+                        except pyrogram.StopTransmission:
+                            if not node.is_stop_transmission:
+                                raise
+                            if getattr(node, "managed_link_task", False):
+                                raise asyncio.CancelledError() from None
+                            raise DownloadPaused("Download paused by operator.") from None
+
+                    operation = (
+                        download_partial(client, _media, part, file_name, progress, attempt)
+                        if part is not None
+                        else client.download_media(
+                            message,
+                            file_name=temp_file_name,
+                            progress=update_download_status,
+                            progress_args=(
+                                message_id, ui_file_name, task_start_time, node, client,
+                            ),
+                        )
+                    )
+                    temp_download_path = await _download_with_stall_guard(
+                        operation, node, message_id, app, media_size=media_size if part else 0
+                    )
+                    if part is None and node.is_stop_transmission:
+                        if isinstance(temp_download_path, str):
+                            _safe_remove_file(temp_download_path)
+                        if getattr(node, "managed_link_task", False):
+                            raise asyncio.CancelledError()
+                        raise DownloadPaused("Download paused by operator.")
+                    if attempt.source_error:
+                        if isinstance(temp_download_path, str):
+                            _safe_remove_file(temp_download_path)
+                        raise attempt.source_error
+                except (DownloadStalled, DownloadDeadlineExceeded, UnresponsiveOperation):
+                    raise
+                except TimeoutError as exc:
+                    raise DownloadRPCTimeout(str(exc)) from exc
+                if part is None:
+                    if not isinstance(temp_download_path, str) or not temp_download_path:
+                        raise DownloadReturnedNoFile("Pyrogram did not return a local file")
+                    last_temp_download_path = temp_download_path
+                    _check_download_finish(media_size, temp_download_path, ui_file_name)
+                    await asyncio.sleep(0.5)
+                    _move_to_download_path(temp_download_path, file_name)
+            if node.task_type in (
+                TaskType.Forward,
+                TaskType.ListenForward,
+            ) and not getattr(node, "managed_link_task", False):
+                _maybe_cleanup_forward_dir(app)
+            if part is not None:
+                node.download_reasons.pop(message_id, None)
+                node.last_download_reason = ""
+            return DownloadStatus.SuccessDownload, file_name
+        except FILE_REFERENCE_ERRORS:
+            if _check_timeout(retry, message_id):
+                reason = "Telegram file reference expired after 3 download attempts."
+                node.download_reasons[message_id] = node.last_download_reason = reason
                 logger.error(
                     f"Message[{message.id}]: "
                     f"{_t('file reference expired for 3 retries, download skipped.')}"
                 )
-        except asyncio.TimeoutError:
-            client.stop_transmission()
-            logger.error(
-                f"Message[{message.id}]: {_t('download timeout')}, "
-                f"{_t('skipping after')} {app.download_timeout}s"
+                break
+            logger.warning(
+                f"Message[{message.id}]: {_t('file reference expired, refetching')}..."
             )
+            await asyncio.sleep(RETRY_TIME_OUT)
+            try:
+                message = await fetch_message(
+                    client,
+                    message,
+                    timeout=rpc_timeout,
+                    pending=getattr(app, "unresponsive_operations", None),
+                )
+            except UnresponsiveOperation:
+                raise
+            except Exception as exc:
+                reason = (
+                    f"File reference refresh timeout after {rpc_timeout}s."
+                    if isinstance(exc, asyncio.TimeoutError)
+                    else f"File reference refresh failed: {type(exc).__name__}."
+                )
+                node.download_reasons[message_id] = node.last_download_reason = reason
+                logger.warning("Message[{}]: {}", message_id, reason)
+                break
+            if not message or getattr(message, "empty", False):
+                reason = "Source message disappeared during file reference refresh."
+                node.download_reasons[message_id] = node.last_download_reason = reason
+                break
+        except UnresponsiveOperation:
+            raise
+        except PartialInUse:
+            return DownloadStatus.Downloading, None
+        except DownloadDeadlineExceeded:
+            reason = f"Media download timeout after {app.download_timeout}s."
+            node.download_reasons[message_id] = node.last_download_reason = reason
+            logger.error("Message[{}]: {}", message_id, reason)
+            break
+        except (DownloadStalled, DownloadRPCTimeout, ConnectionError) as exc:
+            if isinstance(exc, DownloadStalled):
+                reason = f"Media transfer stalled for {app.download_stall_timeout}s."
+            elif isinstance(exc, DownloadRPCTimeout):
+                reason = f"Telegram file RPC timed out: {exc}."
+            else:
+                reason = f"Telegram file connection interrupted: {type(exc).__name__}."
+            node.download_reasons[message_id] = node.last_download_reason = reason
+            logger.warning("Message[{}]: {}", message_id, reason)
+            if part is None or _check_timeout(retry, message_id):
+                break
+            await asyncio.sleep(RETRY_TIME_OUT)
+        except (DownloadPaused, DownloadSizeMismatch) as exc:
+            node.download_reasons[message_id] = node.last_download_reason = str(exc)
+            break
         except FLOOD_WAIT_EXCEPTIONS as wait_err:
-            wait_seconds = wait_err.value + app.flood_wait_extra
-            await asyncio.sleep(wait_seconds)
-            logger.warning("Message[{}]: FlowWait {}", message.id, wait_err.value)
-            _check_timeout(retry, message.id)
+            if getattr(node, "managed_link_task", False):
+                raise
+            reason = f"Telegram requested a {wait_err.value}s wait."
+            node.download_reasons[message_id] = node.last_download_reason = reason
+            logger.warning("Message[{}]: {}", message.id, reason)
+            if not _check_timeout(retry, message.id):
+                await asyncio.sleep(wait_err.value + app.flood_wait_extra)
         except TypeError:
             # pylint: disable = C0301
             logger.warning(
@@ -624,15 +950,21 @@ async def download_media(
                     f"Message[{message.id}]: {_t('Timing out after 3 reties, download skipped.')}"
                 )
         except Exception as e:
+            node.download_reasons[
+                message_id
+            ] = describe_error(e)[1]
+            node.last_download_reason = node.download_reasons[message_id]
             # pylint: disable = C0301
-            logger.error(
-                f"Message[{message.id}]: "
-                f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
-                exc_info=True,
+            logging.getLogger(__name__).error(
+                "Message[%s]: %s", message_id, node.last_download_reason, exc_info=True
             )
             break
 
-    if node.task_type in (TaskType.Forward, TaskType.ListenForward):
+    if not node.download_reasons.get(message_id):
+        node.download_reasons[message_id] = "Media download failed after retries."
+        node.last_download_reason = node.download_reasons[message_id]
+
+    if part is None and node.task_type in (TaskType.Forward, TaskType.ListenForward):
         _safe_remove_file(temp_file_name)
         _safe_remove_file(last_temp_download_path)
 
@@ -916,10 +1248,10 @@ def main_multi():
     3. AccountInstance per account — independent client + bot + workers
     4. Flask WebUI — dashboard + auth wizard
     """
-    from module.account_manager import AccountManager, AccountStatus
     from module.account_instance import AccountInstance
-    from module.web_auth import WebAuthManager
+    from module.account_manager import AccountManager, AccountStatus
     from module.web import init_web_multi
+    from module.web_auth import WebAuthManager
 
     global_config = _load_global_config()
 
@@ -947,7 +1279,7 @@ def main_multi():
 
     # Assign the single event loop to the module-level app (and its _md copy)
     app.loop = loop
-    if _md is not None and hasattr(_md, 'app') and _md.app is not app:
+    if _md is not None and hasattr(_md, "app") and _md.app is not app:
         _md.app.loop = loop
 
     # ── account manager ──────────────────────────────────────────
@@ -966,6 +1298,11 @@ def main_multi():
 
     # ── running account instances ────────────────────────────────
     instances: dict = {}  # account_id -> AccountInstance
+    account_locks: dict = {}
+    stopping = False
+    starting = True
+    startup_task = None
+    start_requests = set()
 
     def get_instance(account_id: str):
         """Get a running AccountInstance by ID (used by web routes)."""
@@ -973,9 +1310,24 @@ def main_multi():
 
     async def start_account(account_id: str) -> bool:
         """Start a single account instance (called from WebUI)."""
+        current = asyncio.current_task()
+        start_requests.add(current)
+        try:
+            async with account_locks.setdefault(account_id, asyncio.Lock()):
+                if stopping:
+                    return False
+                acc = manager.get_account(account_id)
+                if acc and not getattr(acc, "enabled", True):
+                    acc.enabled = True
+                    manager.save()
+                return await _start_account(account_id)
+        finally:
+            start_requests.discard(current)
+
+    async def _start_account(account_id: str) -> bool:
         if account_id in instances:
             logger.warning("Account {} already running", account_id)
-            return True
+            return instances[account_id].is_running
 
         acc = manager.get_account(account_id)
         if not acc or acc.status != AccountStatus.Authenticated.value:
@@ -987,16 +1339,44 @@ def main_multi():
             return False
 
         instance = AccountInstance(acc, manager)
-        result = await instance.start(loop)
-        if result:
-            instances[account_id] = instance
+        instance.retry_startup = True
+        instances[account_id] = instance
+
+        def discard_if_clean():
+            application = getattr(instance, "app", None)
+            connected = bool(
+                getattr(getattr(instance, "client", None), "is_connected", False)
+            )
+            if (
+                not getattr(application, "unresponsive_operations", None)
+                and not getattr(instance, "cleanup_required", False)
+                and not getattr(instance, "tasks", None)
+                and not connected
+                and instances.get(account_id) is instance
+            ):
+                instances.pop(account_id)
+
+        try:
+            result = await instance.start(loop)
+        except BaseException:
+            discard_if_clean()
+            raise
+        if not result:
+            discard_if_clean()
         return result
 
     async def stop_account(account_id: str):
         """Stop a single account instance (called from WebUI)."""
-        instance = instances.pop(account_id, None)
-        if instance:
-            await instance.stop()
+        async with account_locks.setdefault(account_id, asyncio.Lock()):
+            instance = instances.get(account_id)
+            acc = manager.get_account(account_id)
+            if acc:
+                acc.enabled = False
+                manager.save()
+            if instance:
+                await instance.stop()
+                if instances.get(account_id) is instance:
+                    instances.pop(account_id)
 
     # ── start web server ─────────────────────────────────────────
     web_host = global_config.get("web_host", "0.0.0.0")
@@ -1019,8 +1399,12 @@ def main_multi():
 
     # ── auto-start authenticated accounts ────────────────────────
     async def auto_start():
+        nonlocal startup_task
+        startup_task = asyncio.current_task()
         for acc in manager.get_authenticated_accounts():
-            if manager.has_session_file(acc.account_id):
+            if stopping:
+                return
+            if getattr(acc, "enabled", True) and manager.has_session_file(acc.account_id):
                 try:
                     await start_account(acc.account_id)
                 except Exception as e:
@@ -1030,29 +1414,85 @@ def main_multi():
                         e,
                     )
 
-    loop.run_until_complete(auto_start())
+    def request_shutdown():
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
+        if startup_task is not None and not startup_task.done():
+            startup_task.cancel()
+        elif not starting:
+            loop.stop()
 
-    if instances:
-        logger.success("Started {} account(s)", len(instances))
-    else:
-        logger.info("No authenticated accounts. Open the Web UI to add accounts.")
+    signals = []
+    fallback_signals = {}
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(signum, request_shutdown)
+            signals.append(signum)
+        except (NotImplementedError, RuntimeError, ValueError):
+            try:
+                previous = signal.getsignal(signum)
+                signal.signal(
+                    signum,
+                    lambda _signum, _frame: loop.call_soon_threadsafe(request_shutdown),
+                )
+                fallback_signals[signum] = previous
+            except (OSError, RuntimeError, ValueError):
+                logger.debug("Signal handler unavailable signal={}", signum)
 
-    # ── run forever ──────────────────────────────────────────────
+    # Signals also cancel startup so partially initialized accounts are drained.
     try:
-        loop.run_forever()
+        loop.run_until_complete(auto_start())
+        starting = False
+        if not stopping:
+            if instances:
+                logger.success("Started {} account(s)", len(instances))
+            else:
+                logger.info(
+                    "No authenticated accounts. Open the Web UI to add accounts."
+                )
+            loop.run_forever()
     except KeyboardInterrupt:
+        stopping = True
         logger.info("KeyboardInterrupt")
+    except asyncio.CancelledError:
+        stopping = True
+        logger.info("Account startup cancelled for shutdown")
     finally:
-        # graceful shutdown
+        stopping = True
+
         async def shutdown():
-            for aid, inst in list(instances.items()):
+            # Cancel manual startup requests too; their own bounded cleanup keeps
+            # partially connected sessions registered for the drain below.
+            active_starts = [task for task in start_requests if not task.done()]
+            for task in active_starts:
+                task.cancel()
+            if active_starts:
+                await asyncio.wait(active_starts, timeout=5)
+
+            async def stop_instance(aid, inst):
                 try:
                     await inst.stop()
-                except Exception as e:
-                    logger.warning("Error stopping {}: {}", aid, e)
+                except Exception as error:
+                    logger.warning(
+                        "Account shutdown failed account={} error_type={}",
+                        aid,
+                        type(error).__name__,
+                    )
 
-        loop.run_until_complete(shutdown())
-        loop.close()
+            await asyncio.gather(
+                *(stop_instance(aid, inst) for aid, inst in list(instances.items()))
+            )
+
+        try:
+            loop.run_until_complete(shutdown())
+        finally:
+            for signum in signals:
+                loop.remove_signal_handler(signum)
+            for signum, previous in fallback_signals.items():
+                signal.signal(signum, previous)
+            loop.close()
         logger.info("Stopped!")
 
 

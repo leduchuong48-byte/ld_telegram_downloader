@@ -1,4 +1,5 @@
-FROM python:3.11.9-alpine AS build-image
+# syntax=docker/dockerfile:1
+FROM python:3.11.9-alpine@sha256:f9ce6fe33d9a5499e35c976df16d24ae80f6ef0a28be5433140236c2ca482686 AS build-image
 
 WORKDIR /app
 
@@ -16,20 +17,30 @@ RUN set -eux; \
 
 RUN apk add --no-cache rclone
 
-FROM python:3.11.9-alpine AS runtime-image
+FROM python:3.11.9-alpine@sha256:f9ce6fe33d9a5499e35c976df16d24ae80f6ef0a28be5433140236c2ca482686 AS runtime-image
 
 WORKDIR /app
 
 COPY --from=build-image /usr/bin/rclone /app/rclone/rclone
-
 COPY --from=build-image /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 
-COPY config.yaml data.yaml setup.py media_downloader.py /app/
+COPY examples/config.example.yaml /app/config.yaml
+COPY examples/data.example.yaml /app/data.yaml
+COPY setup.py media_downloader.py /app/
 COPY module /app/module
 COPY utils /app/utils
+COPY scripts/recovery_smoke.py /app/scripts/recovery_smoke.py
 
 # Ensure runtime directories exist
-RUN mkdir -p /app/sessions /app/configs /app/downloads /app/temp /app/log
+RUN mkdir -p /app/sessions /app/configs /app/downloads /app/temp /app/log \
+    && chown -R 1000:1001 /app
+
+LABEL org.opencontainers.image.version="3.7.4-account-recovery" \
+      org.opencontainers.image.description="Multi-account Telegram media downloader with supervised account recovery and resumable downloads"
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/app
+USER 1000:1001
+EXPOSE 5000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["python", "-c", "import json,sys,urllib.request; resp=urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=3); data=json.load(resp); sys.exit(0 if resp.status == 200 and data.get('ok') else 1)"]

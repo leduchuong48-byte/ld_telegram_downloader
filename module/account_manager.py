@@ -43,6 +43,7 @@ class AccountConfig:
     bot_token: str = ""
     session_name: str = ""
     status: str = "pending"
+    enabled: bool = True
 
     def to_dict(self) -> dict:
         return {
@@ -53,6 +54,7 @@ class AccountConfig:
             "bot_token": self.bot_token,
             "session_name": self.session_name,
             "status": self.status,
+            "enabled": self.enabled,
         }
 
     @staticmethod
@@ -65,6 +67,7 @@ class AccountConfig:
             bot_token=data.get("bot_token", ""),
             session_name=data.get("session_name", ""),
             status=data.get("status", "pending"),
+            enabled=data.get("enabled", True) is not False,
         )
 
 

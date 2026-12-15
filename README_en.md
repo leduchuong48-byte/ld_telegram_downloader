@@ -1,129 +1,113 @@
-# Project Name
+<div align="center">
 
-![Cover or Demo](docs/cover.gif)
+# LD Telegram Downloader
 
-[![Docker Pulls](https://img.shields.io/docker/pulls/leduchuong/ld_tg_downloader?logo=docker&label=Docker%20Pulls&style=flat-square)](https://hub.docker.com/r/leduchuong/ld_tg_downloader)
-[![GitHub Stars](https://img.shields.io/github/stars/leduchuong48-byte/ld_telegram_downloader?style=flat-square)](https://github.com/leduchuong48-byte/ld_telegram_downloader/stargazers)
-[![GitHub Forks](https://img.shields.io/github/forks/leduchuong48-byte/ld_telegram_downloader?style=flat-square)](https://github.com/leduchuong48-byte/ld_telegram_downloader/network/members)
-[![GitHub Issues](https://img.shields.io/github/issues/leduchuong48-byte/ld_telegram_downloader?style=flat-square)](https://github.com/leduchuong48-byte/ld_telegram_downloader/issues)
-[![License](https://img.shields.io/github/license/leduchuong48-byte/ld_telegram_downloader?style=flat-square)](https://github.com/leduchuong48-byte/ld_telegram_downloader/blob/main/LICENSE)
-[![Build: Passing](https://img.shields.io/badge/Build-Passing-brightgreen.svg)](#)
-[![Platform: ARM64/AMD64](https://img.shields.io/badge/Platform-ARM64%2FAMD64-blue.svg)](#)
+**Self-Hosted Multi-Account Telegram Media Downloader & Task Orchestrator**
 
-[中文](README.md)
+![Version](https://img.shields.io/badge/Version-3.7.4--account--recovery-2aabee?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square&logo=python&logoColor=white)
+![Flask](https://img.shields.io/badge/WebUI-Flask-1f2742?style=flat-square&logo=flask&logoColor=white)
+![Pyrogram](https://img.shields.io/badge/MTProto-Pyrogram-2aabee?style=flat-square)
+![Docker](https://img.shields.io/badge/Deploy-Docker%20Compose-2496ed?style=flat-square&logo=docker&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-36c98d?style=flat-square)
 
-> Better alternative to Telegram Desktop for E-ink devices.
+[简体中文](./README.md) · **English**
 
-One sentence describing what this project does.
+[Preview](#preview) · [Features](#features) · [Deployment](#deployment) · [Configuration](#configuration) · [Usage](#usage) · [Security](#security)
 
-## Why this tool?
+</div>
 
-Tired of <slow workflow> and <manual retries>? This tool is built to remove the 3-second lag and frequent failure points that make demos and operations unreliable.
+---
 
-## Why This Project Is Useful (Pain Points)
+## Introduction
 
-- Pain point 1: The most error-prone or time-consuming part in the old workflow
-- Pain point 2: Cost/maintenance burden of existing solutions
-- Pain point 3: Delivery or collaboration bottlenecks
+**LD Telegram Downloader** (`3.7.4-account-recovery`) is a self-hosted multi-account Telegram media downloader with a dark-mode Flask WebUI and Telegram Bot controls. It supports standard groups/channels, Forum Topics, channel discussion comments, protected content fallback, resumable partial downloads, and supervised account recovery.
 
-## What the Project Does (Features)
+> [!NOTE]
+> Designed for desktop WebUI administration paired with on-demand Telegram Bot commands. Accounts can be added and authenticated directly through the WebUI after container startup.
 
-- Core capability A
-- Core capability B
-- Core capability C
+---
 
-## ⚡️ Quick Start (Run in 3 seconds)
+## Preview
 
-```bash
-docker run --rm -it --pull=always docker.io/leduchuong/ld_tg_downloader:latest
-```
+### Multi-Account Dashboard & Supervised Recovery
 
-> Keep this command copy-paste ready before release; do not require readers to edit parameters.
+![Multi-Account Dashboard](https://raw.githubusercontent.com/leduchuong48-byte/ld_telegram_downloader/main/docs/screenshots/dashboard.png)
 
-## Docker Compose (Portainer / NAS ready)
+### Link, Topic & Comment Task Workspace
 
-```yaml
-services:
-  app:
-    image: docker.io/leduchuong/ld_tg_downloader:latest
-    container_name: ld_tg_downloader
-    restart: unless-stopped
-    environment:
-      - TZ=UTC
-    ports:
-      - "5000:5000"
-```
+![Task Workspace](https://raw.githubusercontent.com/leduchuong48-byte/ld_telegram_downloader/main/docs/screenshots/tasks.png)
 
-## GitHub Topics (pick at least 5)
+### Real-Time Download & Resume Monitor
 
-`#nas` `#homelab` `#selfhosted` `#synology` `#unraid` `#eink` `#automation`
+![Download Monitor](https://raw.githubusercontent.com/leduchuong48-byte/ld_telegram_downloader/main/docs/screenshots/downloads.png)
 
-## 📈 Visual Add-ons (Profile Style)
+---
 
-<p align="left"> <img src="https://komarev.com/ghpvc/?username=leduchuong48-byte&label=Repo%20views&color=0e75b6&style=flat" alt="leduchuong48-byte" /> </p>
+## Features
 
-<p>
-  <img align="left" src="https://github-readme-stats-sigma-five.vercel.app/api/top-langs?username=leduchuong48-byte&show_icons=true&locale=en&layout=compact" alt="top-langs" />
-  <img align="center" src="https://github-readme-stats-sigma-five.vercel.app/api?username=leduchuong48-byte&show_icons=true&locale=en" alt="stats" />
-</p>
+- **Multi-Account Isolation**: Per-account configs, queues, sessions, and persistent SQLite link-task cursors (`configs/<account>_link_tasks.sqlite`).
+- **Forum Topics & Discussion Comments**: Granular scopes (`auto`, `message`, `album`, `comments`, `topic`) and ID-range batch downloading/forwarding.
+- **Resumable Downloads (`.resume-v1`)**: Persistent media-fingerprinted `.part` files keyed by `(account, chat_id, message_id, media_type, file_unique_id, file_size)` with stall detection (`download_stall_timeout`).
+- **Supervised Account Recovery & Health Probes**: Bounded retry backoff, structured transfer diagnostics (`transfer_events`), and `/healthz` + `/readyz` endpoints.
+- **Telegram Bot Control**: Send any `t.me` link to trigger downloads with live progress updates in a single status message, plus per-account trusted user lists (`allowed_user_ids`).
 
-<p><img align="center" src="https://github-readme-streak-stats.herokuapp.com/?user=leduchuong48-byte" alt="streak" /></p>
+---
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=leduchuong48-byte/ld_telegram_downloader&type=Date&theme=dark" />
-  <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=leduchuong48-byte/ld_telegram_downloader&type=Date" />
-  <img alt="Star History" src="https://api.star-history.com/svg?repos=leduchuong48-byte/ld_telegram_downloader&type=Date" />
-</picture>
+## Deployment
 
-## 🧰 Languages and Tools
-
-<p align="left"><img src="https://skillicons.dev/icons?i=python,docker" alt="tech stack"/></p>
-
-## Getting Started
-
-### Prerequisites
-
-- Runtime/language versions
-- Dependency and system requirements
-
-### Installation
+### Docker Compose
 
 ```bash
-<install command>
+cp examples/config.example.yaml config.yaml
+cp examples/data.example.yaml data.yaml
+cp examples/accounts.example.yaml accounts.yaml
+mkdir -p downloads log sessions temp configs
 ```
 
-### Run
+Update `web_login_secret` in `config.yaml`, then start the service:
 
 ```bash
-<run command>
+docker compose up -d --build
 ```
 
-## Usage Example
+Open `http://localhost:5000` in your browser to sign in and manage accounts.
 
-```bash
-<example command>
-```
+---
 
-## Where to Get Help
+## Configuration
 
-- Issues: https://github.com/leduchuong48-byte/ld_telegram_downloader/issues
-- Discussions: https://github.com/leduchuong48-byte/ld_telegram_downloader/discussions
-- Contact (optional)
+See [examples/config.example.yaml](./examples/config.example.yaml) for the complete sanitized template. Key options include:
 
-## Maintainers and Contributors
+| Key | Example | Description |
+| --- | --- | --- |
+| `api_id` / `api_hash` | `0` / `""` | Telegram API credentials (configurable via WebUI) |
+| `bot_token` | `""` | Per-account Telegram Bot token |
+| `allowed_user_ids` | `[]` | Extra Telegram user IDs permitted to control the account Bot |
+| `save_path` | `/app/downloads` | Container destination path for downloaded media |
+| `max_download_task` | `5` | Maximum concurrent downloads per account |
+| `download_stall_timeout` | `120` | Stall timeout in seconds after first byte progress (`0` disables) |
+| `bot_api_proxy` | `null` | Dedicated HTTP proxy for Bot API (e.g. `http://proxy.example.com:8080`) |
+| `web_login_secret` | `change-me` | WebUI login secret; must be changed before deployment |
 
-- Maintainer: @leduchuong48-byte
-- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+---
 
-## 🤝 Connect
+## Usage
 
-- GitHub: https://github.com/leduchuong48-byte
-- Repository: https://github.com/leduchuong48-byte/ld_telegram_downloader
+- **WebUI**: Manage accounts, inspect `/readyz` recovery status, submit link/topic/comment tasks, and monitor live download speeds.
+- **Bot Commands**:
+  - Send a `t.me` link directly (`scope=auto`)
+  - `/download_link <url> [auto|message|album|comments|topic]`
+  - `/forward_link <url> <target> [scope]` (use `me` for Saved Messages)
+  - `/download <url> <start_id> <end_id> [filter]`
+  - `/forward <url> <target> <start_id> <end_id> [filter]`
 
-## Disclaimer
+---
 
-By using this project, you acknowledge and agree to the [Disclaimer](DISCLAIMER.md).
+## Security
 
-## License
+> [!IMPORTANT]
+> Change `web_login_secret` before starting the service and avoid exposing port `5000` directly to the public internet without TLS and access controls.
 
-For example MIT, see [LICENSE](LICENSE)
+> [!WARNING]
+> Never commit `sessions/`, `configs/`, `accounts.yaml`, or `config.yaml` containing real credentials. All account names, links, and filenames shown in documentation and screenshots are synthetic placeholders.

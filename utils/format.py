@@ -18,6 +18,7 @@ class Link:
     post_id: Optional[int] = None
     comment_id: Optional[int] = None
     topic_id: Optional[int] = None
+    single: bool = False
 
 
 def format_byte(size: float, dot=2):
@@ -256,42 +257,61 @@ def truncate_filename(path: str, limit: int = 230) -> str:
 
 
 def extract_info_from_link(link: str) -> Link:
-    """Extract info from link"""
+    """Parse message locations without mixing channel posts and comments."""
     if link in ("me", "self"):
         return Link(group_id=link)
 
     try:
         u = urlparse(link)
         paths = [p for p in u.path.split("/") if p]
-        query = parse_qs(u.query)
+        query = parse_qs(u.query, keep_blank_values=True)
+        if u.scheme not in ("http", "https") or u.hostname not in (
+            "t.me",
+            "telegram.me",
+            "www.t.me",
+        ):
+            return Link()
     except ValueError:
         return Link()
 
     result = Link()
 
-    if "comment" in query:
-        result.group_id = paths[0]
-        result.comment_id = int(query["comment"][0])
-    elif len(paths) == 1 and paths[0] != "c":
-        result.group_id = paths[0]
-    elif len(paths) == 2:
+    def number(value):
+        if not value.isascii() or not value.isdecimal() or int(value) <= 0:
+            raise ValueError("positive message ID required")
+        return int(value)
+
+    try:
+        if not paths:
+            return Link()
         if paths[0] == "c":
-            result.group_id = int(f"-100{paths[1]}")
+            if len(paths) not in (2, 3, 4):
+                return Link()
+            result.group_id = -1000000000000 - number(paths[1])
+            tail = paths[2:]
         else:
+            if len(paths) not in (1, 2, 3) or not re.fullmatch(
+                r"[A-Za-z0-9_]+", paths[0]
+            ):
+                return Link()
             result.group_id = paths[0]
-            result.post_id = int(paths[1])
-    elif len(paths) == 3:
-        if paths[0] == "c":
-            result.group_id = int(f"-100{paths[1]}")
-            result.post_id = int(paths[2])
-        else:
-            result.group_id = paths[0]
-            result.topic_id = int(paths[1])
-            result.post_id = int(paths[2])
-    elif len(paths) == 4 and paths[0] == "c":
-        result.group_id = int(f"-100{paths[1]}")
-        result.topic_id = int(paths[2])
-        result.post_id = int(paths[3])
+            tail = paths[1:]
+        if tail:
+            result.post_id = number(tail[-1])
+        if len(tail) == 2:
+            result.topic_id = number(tail[0])
+        if "thread" in query:
+            thread = number(query["thread"][0])
+            if result.topic_id and result.topic_id != thread:
+                return Link()
+            result.topic_id = thread
+        if "comment" in query:
+            if not result.post_id:
+                return Link()
+            result.comment_id = number(query["comment"][0])
+        result.single = "single" in query
+    except (ValueError, IndexError):
+        return Link()
 
     return result
 

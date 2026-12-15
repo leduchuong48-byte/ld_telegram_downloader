@@ -320,6 +320,38 @@
     .filter-hidden-input { display: none; }
 
     .section-title { margin: 0 0 12px; font-size: 18px; }
+    .link-jobs-toolbar, .link-items-toolbar, .link-items-paging {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .link-jobs-toolbar .section-title, .link-items-toolbar .section-title { margin: 0; }
+    .link-jobs-toolbar select, .link-items-toolbar select { width: auto; margin: 0; }
+    .link-jobs-table { overflow-x: auto; margin-top: 12px; }
+    .link-jobs-table table { min-width: 690px; }
+    .link-job-source { max-width: 350px; overflow-wrap: anywhere; }
+    .link-job-progress { display: grid; gap: 4px; min-width: 165px; }
+    .link-job-progress progress {
+      appearance: none;
+      width: 100%;
+      height: 6px;
+      border: 0;
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--line);
+    }
+    .link-job-progress progress::-webkit-progress-bar { background: var(--line); }
+    .link-job-progress progress::-webkit-progress-value { background: var(--primary); }
+    .link-job-progress progress::-moz-progress-bar { background: var(--primary); }
+    .link-job-meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+    .link-job-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .link-job-actions .btn, .link-items-paging .btn { min-height: 34px; padding: 8px 10px; }
+    .link-items { padding: 12px; margin-top: 12px; border: 1px solid var(--line); border-radius: 10px; }
+    .link-items table { margin-top: 8px; }
+    .link-items-paging { justify-content: flex-end; margin-top: 8px; }
+    .link-jobs :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
     .split {
       display: grid;
       grid-template-columns: 1.35fr 1fr;
@@ -409,6 +441,14 @@
     @media (max-width: 980px) {
       .split { grid-template-columns: 1fr; }
     }
+    @media (max-width: 800px) {
+      .link-jobs-table table { display: block; min-width: 0; }
+      .link-jobs-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      .link-jobs-table tbody { display: block; }
+      .link-jobs-table tbody tr { display: grid; gap: 7px; padding: 12px 0; border-top: 1px solid var(--line); }
+      .link-jobs-table td { padding: 0; border: 0; }
+      .link-job-source { max-width: none; }
+    }
     @media (max-width: 720px) {
       .container { width: 94vw; margin-top: 20px; }
       .grid { grid-template-columns: 1fr; }
@@ -436,6 +476,53 @@
         <a class="btn btn-ghost" href="/">仪表盘</a>
       </nav>
     </header>
+
+    <div id="runtimeHealth" class="panel" role="status" aria-live="polite">正在检查任务服务连接…</div>
+
+    <section class="panel link-jobs" aria-labelledby="linkJobsTitle">
+      <div class="link-jobs-toolbar">
+        <h2 class="section-title" id="linkJobsTitle">链接批量任务</h2>
+        <select class="input" id="linkJobsFilter" aria-label="筛选批量任务">
+          <option value="">全部状态</option>
+          <option value="active">进行中</option>
+          <option value="attention">暂停或失败</option>
+          <option value="completed">已完成</option>
+        </select>
+      </div>
+      <div id="linkJobsError" class="link-job-meta" role="status" hidden></div>
+      <section class="link-items" id="linkItems" aria-labelledby="linkItemsTitle" hidden>
+        <div class="link-items-toolbar">
+          <h3 class="section-title" id="linkItemsTitle">子任务</h3>
+          <div class="link-job-actions">
+            <select class="input" id="linkItemsFilter" aria-label="筛选子任务">
+              <option value="">全部消息</option>
+              <option value="pending">等待中</option>
+              <option value="active">传输中</option>
+              <option value="done">成功</option>
+              <option value="failed">失败</option>
+              <option value="skipped">跳过</option>
+              <option value="uncertain">发送待核对</option>
+            </select>
+            <button class="btn btn-ghost" id="linkItemsClose" type="button">关闭明细</button>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>消息 ID</th><th>文件名</th><th>状态</th></tr></thead>
+          <tbody id="linkItemsBody"></tbody>
+        </table>
+        <div class="link-items-paging">
+          <button class="btn btn-ghost" id="linkItemsPrevious" type="button">上一页</button>
+          <span class="link-job-meta" id="linkItemsPage"></span>
+          <button class="btn btn-ghost" id="linkItemsNext" type="button">下一页</button>
+        </div>
+      </section>
+      <div class="link-jobs-table" tabindex="0" aria-label="链接批量任务列表">
+        <table>
+          <thead><tr><th>来源与任务 ID</th><th>整组进度</th><th>状态</th><th>整组操作</th></tr></thead>
+          <tbody id="linkJobsBody"></tbody>
+        </table>
+      </div>
+    </section>
 
     <section class="panel">
       <div class="tabs">
@@ -472,14 +559,38 @@
         <hr style="border:0;border-top:1px solid rgba(83,99,146,.32);margin:16px 0;">
         <form id="quickDownloadForm" novalidate>
           <div class="field">
-            <label class="label" for="quickLink">快速下载（单条 t.me 链接）</label>
+            <label class="label" for="quickLink">链接下载（支持话题和评论）</label>
             <input id="quickLink" class="input" type="text" placeholder="https://t.me/..." required>
           </div>
-          <button class="btn btn-primary" type="submit">快速下载</button>
+          <div class="field">
+            <label class="label" for="quickScope">下载范围</label>
+            <select id="quickScope" class="input">
+              <option value="auto">指定消息及相册（默认）</option>
+              <option value="message">仅指定消息</option>
+              <option value="comments">该帖全部评论（不含正文）</option>
+              <option value="topic">整个话题</option>
+            </select>
+          </div>
+          <button class="btn btn-primary" type="submit">创建链接下载</button>
         </form>
       </div>
 
       <div class="tab-panel" id="tab-forward">
+        <form id="linkForwardForm">
+          <div class="grid">
+            <div class="field"><label class="label" for="linkForwardFrom">消息、评论或话题链接</label><input id="linkForwardFrom" class="input" type="url" required></div>
+            <div class="field"><label class="label" for="linkForwardTo">目标聊天或话题（收藏夹填 me）</label><input id="linkForwardTo" class="input" required></div>
+            <div class="field"><label class="label" for="linkForwardScope">转发范围</label>
+              <select id="linkForwardScope" class="input">
+                <option value="auto">指定消息及相册（默认）</option><option value="message">仅指定消息</option>
+                <option value="comments">该帖全部媒体评论</option><option value="topic">整个话题内媒体</option>
+              </select>
+            </div>
+          </div>
+          <button class="btn btn-primary" type="submit">创建链接转发</button>
+        </form>
+        <hr style="border:0;border-top:1px solid var(--line);margin:16px 0;">
+        <p class="subtitle">按消息 ID 范围转发</p>
         <form id="forwardForm" novalidate>
           <div class="grid">
             <div class="field">
@@ -607,7 +718,7 @@
     </section>
 
     <section class="panel">
-      <h2 class="section-title">活动任务</h2>
+      <h2 class="section-title">其他任务</h2>
       <table>
         <thead>
           <tr>
@@ -645,6 +756,19 @@
       const toastWrap = document.getElementById('toastWrap');
       const tasksBody = document.getElementById('tasksBody');
       const listenersWrap = document.getElementById('listenersWrap');
+      const taskUrl = '/account/' + encodeURIComponent(accountId) + '/tasks/';
+      const linkJobsBody = document.getElementById('linkJobsBody');
+      const linkJobsFilter = document.getElementById('linkJobsFilter');
+      const linkItems = document.getElementById('linkItems');
+      const linkItemsBody = document.getElementById('linkItemsBody');
+      const linkItemsFilter = document.getElementById('linkItemsFilter');
+      const linkItemsPrevious = document.getElementById('linkItemsPrevious');
+      const linkItemsNext = document.getElementById('linkItemsNext');
+      const linkOperations = new Set();
+      let itemView = null;
+      let linkJobsMarkup = '';
+      let taskRefresh = 0;
+      let appliedTaskRefresh = 0;
       let pendingCount = 0;
       let loadingTimer = null;
 
@@ -686,7 +810,32 @@
         }, 2600);
       }
 
-      async function requestJSON(url, options, withLoading) {
+      const submissionKeys = new Map();
+      const submissionsInFlight = new Map();
+
+      function requestJSON(url, options, withLoading) {
+        const durable = /\/tasks\/(download_link|forward_link)$/.test(url) && options && options.method === 'POST';
+        const fingerprint = durable ? url + '\n' + options.body : null;
+        if (fingerprint && submissionsInFlight.has(fingerprint)) return submissionsInFlight.get(fingerprint);
+        if (fingerprint) {
+          let key = submissionKeys.get(fingerprint);
+          if (!key) {
+            const bytes = new Uint8Array(16);
+            window.crypto.getRandomValues(bytes);
+            key = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+            submissionKeys.set(fingerprint, key);
+          }
+          options = Object.assign({}, options, { headers: Object.assign({}, options.headers, { 'Idempotency-Key': key }) });
+        }
+        const promise = sendJSON(url, options, withLoading).then(function (data) {
+          if (fingerprint && data.ok) submissionKeys.delete(fingerprint);
+          return data;
+        }).finally(function () { if (fingerprint) submissionsInFlight.delete(fingerprint); });
+        if (fingerprint) submissionsInFlight.set(fingerprint, promise);
+        return promise;
+      }
+
+      async function sendJSON(url, options, withLoading) {
         const useLoading = withLoading !== false;
         if (useLoading) setLoading(true);
         try {
@@ -770,18 +919,165 @@
       }
 
       function statusBadge(task) {
+        if (task.status) {
+          const labels = { completed: '已完成', failed: '失败', paused: '已暂停', scanning: '扫描中', waiting: '等待中', running: '执行中' };
+          const styles = { completed: 'badge-running', running: 'badge-running', failed: 'badge-stopped' };
+          return '<span class="badge ' + (styles[task.status] || 'badge-pending') + '">' +
+            escapeHTML(labels[task.status] || task.status) + '</span>';
+        }
         if (task.running) return '<span class="badge badge-running">运行中</span>';
         if (task.stopped) return '<span class="badge badge-stopped">已停止</span>';
         return '<span class="badge badge-pending">等待中</span>';
       }
 
+      const itemLabels = {
+        pending: '等待中', downloading: '下载中', forwarding: '发送中',
+        done: '成功', failed: '失败', skipped: '跳过', uncertain: '发送待核对'
+      };
+      const scopeLabels = { message: '单条消息', album: '相册', comments: '评论区', topic: '话题', chat: '聊天记录' };
+
+      function renderLinkJobs() {
+        const filter = linkJobsFilter.value;
+        const jobs = tasks.filter(task => task.item_counts);
+        const visible = jobs.filter(task => !filter ||
+          (filter === 'active' && (task.running || task.resuming)) ||
+          (filter === 'attention' && (task.status === 'paused' || task.status === 'failed')) ||
+          (filter === 'completed' && task.status === 'completed'));
+        const buttons = document.activeElement.dataset;
+        const markup = visible.map(function (task) {
+          const id = String(task.task_id);
+          const counts = task.item_counts;
+          const success = counts.done || 0;
+          const failed = counts.failed || 0;
+          const skipped = counts.skipped || 0;
+          const uncertain = counts.uncertain || 0;
+          const processed = success + failed + skipped + uncertain;
+          const busy = linkOperations.has(id) || task.pausing || task.resuming;
+          const expanded = Boolean(itemView && itemView.taskId === id);
+          const progress = task.scanned && task.total
+            ? '<progress aria-label="已处理消息数" max="' + task.total + '" value="' + processed + '"></progress>' : '';
+          const tally = task.scanned ? '已处理 ' + processed + ' / ' + task.total : '已发现 ' + task.total + ' 条消息';
+          const transfers = task.active_downloads.map(function (file) {
+            const percentage = file.total_bytes > 0
+              ? ' / ' + formatSize(file.total_bytes) + ' (' + Math.min(100, file.downloaded_bytes / file.total_bytes * 100).toFixed(1) + '%)'
+              : '';
+            const speed = file.speed_bps > 0 ? ' · ' + formatSize(file.speed_bps) + '/s' : '';
+            return '<div class="link-job-meta">' + escapeHTML(file.file_name || '消息 ' + file.message_id) +
+              '<br>' + formatSize(file.downloaded_bytes) + percentage + speed + '</div>';
+          }).join('');
+          const status = task.pausing ? '<span class="badge badge-pending">正在暂停</span>' :
+            task.resuming ? '<span class="badge badge-pending">正在恢复</span>' : statusBadge(task);
+          const reason = uncertain
+            ? '有 ' + uncertain + ' 条消息的发送结果待核对，暂不可恢复。' : task.last_reason;
+          const action = task.running ? ['pause_link', '暂停整组'] :
+            task.resumable ? ['resume_link', '恢复整组'] : null;
+          return '<tr><td class="link-job-source"><strong>' + (task.type === 'Forward' ? '链接转发' : '链接下载') +
+            '</strong> <span class="link-job-meta">' + escapeHTML(scopeLabels[task.scope] || task.scope || '') +
+            (task.transfer_mode === 'download_upload' ? ' · 下载后上传' : '') + '</span>' +
+            '<div class="link-job-meta">' + escapeHTML(task.link || task.chat_id) + '</div><code>' + id + '</code></td>' +
+            '<td><div class="link-job-progress"><strong>' + tally + '</strong>' + progress +
+            '<div class="link-job-meta">成功 ' + success + ' · 失败 ' + failed + ' · 跳过 ' + skipped +
+            ' · 等待 ' + (counts.pending || 0) + (uncertain ? ' · 待核对 ' + uncertain : '') + '</div>' +
+            transfers + '</div></td><td>' + status +
+            (reason ? '<div class="link-job-meta">' + escapeHTML(reason) + '</div>' : '') + '</td>' +
+            '<td><div class="link-job-actions"><button class="btn btn-ghost" type="button" data-link-id="' + id +
+            '" data-link-action="items" aria-controls="linkItems" aria-expanded="' + expanded + '">' +
+            (expanded ? '收起明细' : '查看明细') + '</button>' +
+            (action ? '<button class="btn btn-primary" type="button" data-link-id="' + id + '" data-link-action="' +
+              action[0] + '"' + (busy ? ' disabled' : '') + '>' + action[1] + '</button>' : '') + '</div></td></tr>';
+        }).join('') || '<tr><td colspan="4"><div class="empty">' +
+          (jobs.length ? '没有符合筛选条件的任务' : '暂无链接批量任务') + '</div></td></tr>';
+        if (linkJobsMarkup === markup) return;
+        linkJobsMarkup = markup;
+        linkJobsBody.innerHTML = markup;
+        if (buttons.linkId) {
+          const rowButtons = Array.from(linkJobsBody.querySelectorAll('[data-link-id="' + buttons.linkId + '"]'));
+          const target = rowButtons.find(button => button.dataset.linkAction === buttons.linkAction && !button.disabled);
+          (target || rowButtons[0])?.focus({ preventScroll: true });
+        }
+      }
+
+      async function fetchLinkItems() {
+        if (!itemView || itemView.loading) return;
+        const view = itemView;
+        view.loading = true;
+        const cursor = view.cursors[view.cursors.length - 1];
+        const query = new URLSearchParams({ after: cursor, status: linkItemsFilter.value });
+        const data = await requestJSON(taskUrl + 'link/' + view.taskId + '/items?' + query, { cache: 'no-store' }, false);
+        if (view !== itemView) return;
+        view.loading = false;
+        view.next = data.ok ? data.next_after : null;
+        const task = tasks.find(task => String(task.task_id) === view.taskId);
+        const activeNames = new Map((task?.active_downloads || []).map(file => [file.message_id, file.file_name]));
+        linkItemsBody.innerHTML = data.ok && data.items.length
+          ? data.items.map(item => '<tr><td>' + item.message_id + '</td><td class="link-job-source">' +
+            escapeHTML(activeNames.get(item.message_id) || item.file_name || '—') + '</td><td>' +
+            escapeHTML(itemLabels[item.status] || item.status) + '</td></tr>').join('')
+          : '<tr><td colspan="3" class="empty">' + escapeHTML(data.ok ? '本页暂无符合条件的消息。' : data.error) + '</td></tr>';
+        linkItemsPrevious.disabled = view.cursors.length === 1;
+        linkItemsNext.disabled = view.next == null;
+      }
+
+      function showLinkItems(taskId, cursors) {
+        itemView = taskId ? { taskId, cursors } : null;
+        linkItems.hidden = !itemView;
+        renderLinkJobs();
+        if (!itemView) return;
+        document.getElementById('linkItemsTitle').textContent = '子任务 · ' + taskId;
+        document.getElementById('linkItemsPage').textContent = '第 ' + cursors.length + ' 页';
+        linkItemsPrevious.disabled = true;
+        linkItemsNext.disabled = true;
+        linkItemsBody.innerHTML = '<tr><td colspan="3" class="empty">正在加载消息…</td></tr>';
+        fetchLinkItems();
+      }
+
+      linkJobsFilter.addEventListener('change', renderLinkJobs);
+      document.getElementById('linkItemsClose').addEventListener('click', function () {
+        const id = itemView.taskId;
+        showLinkItems(null);
+        const opener = linkJobsBody.querySelector('[data-link-id="' + id + '"][data-link-action="items"]');
+        (opener || linkJobsFilter).focus();
+      });
+      linkItemsFilter.addEventListener('change', () => showLinkItems(itemView.taskId, [0]));
+      linkItemsPrevious.addEventListener('click', () => showLinkItems(itemView.taskId, itemView.cursors.slice(0, -1)));
+      linkItemsNext.addEventListener('click', () => showLinkItems(itemView.taskId, [...itemView.cursors, itemView.next]));
+      linkJobsBody.addEventListener('click', async function (event) {
+        const button = event.target.closest('[data-link-action]');
+        if (!button) return;
+        const id = button.dataset.linkId;
+        const action = button.dataset.linkAction;
+        if (action === 'items') {
+          linkItemsFilter.value = '';
+          const opening = !itemView || itemView.taskId !== id;
+          showLinkItems(opening ? id : null, [0]);
+          if (opening) {
+            linkItems.scrollIntoView({ block: 'nearest' });
+            linkItemsFilter.focus({ preventScroll: true });
+          }
+          return;
+        }
+        if (linkOperations.has(id)) return;
+        linkOperations.add(id);
+        renderLinkJobs();
+        const data = await requestJSON(taskUrl + action, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task_id: id })
+        });
+        showToast(data.ok ? (action === 'pause_link' ? '整组已暂停。' : '整组已恢复。') : data.error, data.ok ? 'ok' : 'err');
+        await fetchTasks();
+        linkOperations.delete(id);
+        renderLinkJobs();
+      });
+
       function renderTasks() {
-        if (!tasks || tasks.length === 0) {
+        renderLinkJobs();
+        const otherTasks = tasks.filter(task => !task.item_counts);
+        if (otherTasks.length === 0) {
           tasksBody.innerHTML = '<tr><td colspan="12"><div class="empty">暂无任务</div></td></tr>';
           return;
         }
 
-        tasksBody.innerHTML = tasks.map(function (task) {
+        tasksBody.innerHTML = otherTasks.map(function (task) {
           const canStop = !!task.running && !task.stopped;
           const totalBytes = Number(task.total_bytes || 0);
           const downBytes = Number(task.downloaded_bytes || 0);
@@ -799,16 +1095,16 @@
           return (
             '<tr>' +
               '<td>' + Number(task.task_id || 0) + '</td>' +
-              '<td>' + (task.type || '-') + '</td>' +
+              '<td>' + (task.type || '-') + (task.transfer_mode === 'download_upload' ? '<div>下载后上传</div>' : '') + '</td>' +
               '<td style="word-break:break-all;">' + (task.chat_id || task.chat || '-') + '</td>' +
               '<td>' + Number(task.total || 0) + '</td>' +
-              '<td>' + Number(task.downloaded || 0) + '</td>' +
+              '<td>' + Number((task.downloaded || 0) + (task.forwarded || 0)) + '</td>' +
               '<td>' + Number(task.failed || 0) + '</td>' +
               '<td>' + Number(task.skipped || 0) + '</td>' +
               '<td>' + progressBar + '</td>' +
               '<td style="white-space:nowrap;">' + speedDisplay + '</td>' +
               '<td style="white-space:nowrap;">' + etaDisplay + '</td>' +
-              '<td>' + statusBadge(task) + '</td>' +
+              '<td>' + statusBadge(task) + (task.last_reason ? '<div style="max-width:240px">' + escapeHTML(task.last_reason) + '</div>' : '') + '</td>' +
               '<td><button class="btn btn-danger" type="button" data-stop-task="' + Number(task.task_id || 0) + '" ' + (canStop ? '' : 'disabled') + '>停止</button></td>' +
             '</tr>'
           );
@@ -833,14 +1129,42 @@
         });
       }
 
+      async function fetchRuntimeHealth() {
+        const banner = document.getElementById('runtimeHealth');
+        try {
+          const response = await fetch('/healthz', { cache: 'no-store' });
+          const data = await response.json();
+          const health = (data.accounts || []).find(item => item.account_id === accountId);
+          banner.hidden = Boolean(health && health.ready);
+          if (banner.hidden) return;
+          if (!health) banner.textContent = '账号尚未就绪，请检查账号是否已启动。';
+          else if (health.unresponsive_operations) banner.textContent = '有操作尚未完全停止，账号已隔离。请先核对任务与发送结果，再恢复账号。';
+          else if (health.status === 'auth_required') banner.textContent = '账号认证已失效，请返回仪表盘重新登录。';
+          else if (health.status === 'recovering') banner.textContent = '账号正在恢复连接，任务暂时暂停。连接恢复后，链接任务需手动继续。';
+          else if (health.last_bot_mtproto_error_type) banner.textContent = '机器人媒体连接不可用，请检查连接或会话状态；任务不会自动重复发送。';
+          else banner.textContent = '任务服务连接不稳定，请稍后检查。停止和帮助命令使用独立入口。';
+        } catch (error) {
+          banner.hidden = false;
+          banner.textContent = '暂时无法确认任务服务状态，请检查网络后刷新。';
+        }
+      }
+
       async function fetchTasks() {
-        const data = await requestJSON('/account/' + encodeURIComponent(accountId) + '/tasks/list', { method: 'GET' }, false);
+        const refresh = ++taskRefresh;
+        const data = await requestJSON(taskUrl + 'list', { cache: 'no-store' }, false);
+        if (refresh < appliedTaskRefresh) return;
+        appliedTaskRefresh = refresh;
+        const error = document.getElementById('linkJobsError');
         if (!data.ok && !Array.isArray(data)) {
+          error.textContent = '任务状态刷新失败，当前显示上次获取的结果。';
+          error.hidden = false;
           return;
         }
+        error.hidden = true;
         const list = Array.isArray(data) ? data : (Array.isArray(data.tasks) ? data.tasks : []);
         tasks = list;
         renderTasks();
+        fetchLinkItems();
       }
 
       async function fetchListeners() {
@@ -1658,7 +1982,7 @@
         const data = await requestJSON('/account/' + encodeURIComponent(accountId) + '/tasks/download_link', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ link: link })
+          body: JSON.stringify({ link: link, scope: document.getElementById('quickScope').value })
         });
         if (!data.ok) {
           showToast(data.error || '快速下载任务创建失败。', 'err');
@@ -1666,6 +1990,18 @@
         }
         showToast('快速下载任务已创建。', 'ok');
         if (chatHistoryHandlers.quickLink) chatHistoryHandlers.quickLink.save(link);
+        await fetchTasks();
+      });
+
+      document.getElementById('linkForwardForm').addEventListener('submit', async function (event) {
+        event.preventDefault();
+        const data = await requestJSON('/account/' + encodeURIComponent(accountId) + '/tasks/forward_link', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({link: document.getElementById('linkForwardFrom').value.trim(),
+            to_chat: document.getElementById('linkForwardTo').value.trim(),
+            scope: document.getElementById('linkForwardScope').value})
+        });
+        showToast(data.ok ? '链接转发任务已创建。' : data.error, data.ok ? 'ok' : 'err');
         await fetchTasks();
       });
 
@@ -1727,6 +2063,8 @@
       renderListeners();
       fetchTasks();
       fetchListeners();
+      fetchRuntimeHealth();
+      window.setInterval(fetchRuntimeHealth, 15000);
       window.setInterval(fetchTasks, 3000);
       window.setInterval(fetchListeners, 3000);
 

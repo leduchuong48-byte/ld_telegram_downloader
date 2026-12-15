@@ -302,6 +302,9 @@
               <p class="meta-row">Bot 用户名：{{ account.session_name or '未提供' }}</p>
             </div>
 
+            {% if account.runtime %}
+              <p>运行状态：{{ account.runtime.status }} · {{ account.runtime.recovery_phase or '' }}{% if account.runtime.last_error_type %} · {{ account.runtime.last_error_type }}{% endif %}{% if account.runtime.configured_scans_paused %} · 自动频道扫描已暂停{% endif %}</p>
+            {% endif %}
             <div class="actions">
               <a class="btn btn-ghost" href="/account/{{ account.account_id }}/tasks">任务</a>
               <a class="btn btn-ghost" href="/account/{{ account.account_id }}/downloads">下载</a>

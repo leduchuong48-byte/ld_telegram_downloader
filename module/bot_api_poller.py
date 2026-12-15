@@ -4,6 +4,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Pattern, Tuple
@@ -106,6 +107,17 @@ class BotApiUser:
 
 
 class BotApiMessage:
+    _MEDIA_FIELDS = {
+        "photo": pyrogram.enums.MessageMediaType.PHOTO,
+        "video": pyrogram.enums.MessageMediaType.VIDEO,
+        "document": pyrogram.enums.MessageMediaType.DOCUMENT,
+        "audio": pyrogram.enums.MessageMediaType.AUDIO,
+        "animation": pyrogram.enums.MessageMediaType.ANIMATION,
+        "voice": pyrogram.enums.MessageMediaType.VOICE,
+        "video_note": pyrogram.enums.MessageMediaType.VIDEO_NOTE,
+        "sticker": pyrogram.enums.MessageMediaType.STICKER,
+    }
+
     def __init__(self, message: Optional[Dict[str, Any]]):
         self._message = message or {}
 
@@ -139,28 +151,24 @@ class BotApiMessage:
     def chat(self):
         chat = self._message.get("chat") or {}
         return SimpleNamespace(
-            id=int(chat.get("id", 0) or 0), type=chat.get("type") or ""
+            id=int(chat.get("id", 0) or 0),
+            type=chat.get("type") or "",
+            title=chat.get("title") or "",
         )
 
     @property
     def media(self):
-        if "photo" in self._message:
-            return pyrogram.enums.MessageMediaType.PHOTO
-        if "video" in self._message:
-            return pyrogram.enums.MessageMediaType.VIDEO
-        if "document" in self._message:
-            return pyrogram.enums.MessageMediaType.DOCUMENT
-        if "audio" in self._message:
-            return pyrogram.enums.MessageMediaType.AUDIO
+        for field, media_type in self._MEDIA_FIELDS.items():
+            if field in self._message:
+                return media_type
         return None
 
     @property
     def photo(self):
-        return (
-            self._to_object(self._message.get("photo"))
-            if "photo" in self._message
-            else None
-        )
+        sizes = self._message.get("photo")
+        if not sizes:
+            return None
+        return self._to_object(sizes[-1] if isinstance(sizes, list) else sizes)
 
     @property
     def video(self):
@@ -187,6 +195,42 @@ class BotApiMessage:
         )
 
     @property
+    def animation(self):
+        return (
+            self._to_object(self._message.get("animation"))
+            if "animation" in self._message
+            else None
+        )
+
+    @property
+    def voice(self):
+        return (
+            self._to_object(self._message.get("voice"))
+            if "voice" in self._message
+            else None
+        )
+
+    @property
+    def video_note(self):
+        return (
+            self._to_object(self._message.get("video_note"))
+            if "video_note" in self._message
+            else None
+        )
+
+    @property
+    def sticker(self):
+        return (
+            self._to_object(self._message.get("sticker"))
+            if "sticker" in self._message
+            else None
+        )
+
+    @property
+    def forward_origin(self):
+        return self._to_object(self._message.get("forward_origin"))
+
+    @property
     def reply_to_message(self):
         reply = self._message.get("reply_to_message")
         return BotApiMessage(reply) if reply else None
@@ -198,6 +242,15 @@ class BotApiMessage:
     @property
     def caption(self):
         return self._message.get("caption")
+
+    @property
+    def caption_entities(self):
+        return self._to_object(self._message.get("caption_entities") or [])
+
+    @property
+    def date(self):
+        value = self._message.get("date")
+        return datetime.fromtimestamp(value) if value else None
 
     @property
     def empty(self) -> bool:
@@ -236,7 +289,7 @@ class BotApiFacadeClient:
 
     def __init__(self, bot_token: str):
         self.bot_token = bot_token
-        self._base_url = f"https://api.openai.com/v1"
+        self._base_url = f"https://api.telegram.org/bot{bot_token}"
         self._me = None
         # Provide a .loop attribute for compatibility with code that reads it
         self.loop = None
@@ -394,7 +447,7 @@ class BotApiPoller:
 
         self._running = True
         self._offset = 0
-        self._base_url = f"https://api.openai.com/v1"
+        self._base_url = f"https://api.telegram.org/bot{self.bot_token}"
         self._offset_file = Path("/app/data/bot_api_offset.txt")
         self._offset_file.parent.mkdir(parents=True, exist_ok=True)
         if self._offset_file.exists():

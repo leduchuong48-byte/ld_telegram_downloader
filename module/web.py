@@ -4,9 +4,10 @@ import asyncio
 import logging
 import os
 import threading
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import TYPE_CHECKING, Optional
 
-from flask import Flask, jsonify, render_template, request, redirect, url_for
+from flask import Flask, jsonify, redirect, render_template, request, url_for
 from flask_login import LoginManager, UserMixin, login_required, login_user
 
 import utils
@@ -18,6 +19,7 @@ from module.download_stat import (
     get_total_download_speed,
     set_download_state,
 )
+from module.link_tasks import ITEM_STATUS_FILTERS
 from utils.crypto import AesBase64
 from utils.format import format_byte
 
@@ -69,19 +71,35 @@ def get_flask_app() -> Flask:
 
 
 @_flask_app.route("/healthz")
+@_flask_app.route("/readyz")
 def healthz():
     """Container health endpoint."""
     configured_accounts = 0
     running_accounts = 0
+    expected_accounts = 0
+    ready_accounts = 0
+    account_health = []
 
     if _account_manager and getattr(_account_manager, "accounts", None):
         configured_accounts = len(_account_manager.accounts)
         if _get_instance_callback:
-            for account_id in _account_manager.accounts:
-                if _get_instance_callback(account_id):
+            for account_id, cfg in _account_manager.accounts.items():
+                enabled = getattr(cfg, "enabled", True)
+                expected_accounts += int(enabled)
+                instance = _get_instance_callback(account_id)
+                if instance:
                     running_accounts += 1
+                    health = instance.web_get_runtime_health()
+                else:
+                    health = {"account_id": account_id, "ready": False,
+                              "status": "unavailable" if enabled else "disabled",
+                              "runtime_monitor_recent": False,
+                              "recovery_phase": "missing_instance" if enabled else "disabled"}
+                health["enabled"] = enabled
+                account_health.append(health)
+                ready_accounts += int(enabled and health.get("ready", False))
 
-    ok = configured_accounts == 0 or running_accounts > 0
+    ok = expected_accounts == 0 or ready_accounts == expected_accounts
     status_code = 200 if ok else 503
     return (
         jsonify(
@@ -89,19 +107,58 @@ def healthz():
                 "ok": ok,
                 "web": "ok",
                 "configured_accounts": configured_accounts,
+                "expected_accounts": expected_accounts,
                 "running_accounts": running_accounts,
+                "ready_accounts": ready_accounts,
+                "available": ready_accounts > 0,
+                "accounts": account_health,
             }
         ),
         status_code,
     )
 
 
-def _run_async(coro):
+@_flask_app.route("/livez")
+def livez():
+    """Process and event-loop liveness, independent of external services."""
+    if _event_loop is None:
+        return jsonify({"ok": True, "web": "ok"})
+    try:
+
+        async def ping():
+            return True
+
+        _run_async(ping(), timeout=1)
+    except Exception:
+        return jsonify({"ok": False, "web": "ok", "event_loop": "unresponsive"}), 503
+    return jsonify({"ok": True, "web": "ok", "event_loop": "ok"})
+
+
+@_flask_app.errorhandler(FutureTimeoutError)
+def async_timeout(_error):
+    return (
+        jsonify(
+            {
+                "ok": False,
+                "error_code": "REQUEST_TIMEOUT",
+                "error": "请求已超时并请求取消；请先检查任务列表再重试。",
+            }
+        ),
+        504,
+    )
+
+
+def _run_async(coro, timeout=120):
     """Run an async coroutine from Flask (sync) context."""
     if _event_loop is None:
+        coro.close()
         raise RuntimeError("Event loop not set")
     future = asyncio.run_coroutine_threadsafe(coro, _event_loop)
-    return future.result(timeout=120)
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeoutError:
+        future.cancel()
+        raise
 
 
 # ── legacy init (kept for backward compat) ───────────────────────
@@ -220,7 +277,11 @@ def index():
 
     accounts = []
     for acc in _account_manager.list_accounts():
-        accounts.append(acc.to_dict())
+        account = acc.to_dict()
+        instance = _get_instance_callback(acc.account_id) if _get_instance_callback else None
+        account["running"] = bool(instance)
+        account["runtime"] = instance.web_get_runtime_health() if instance else {}
+        accounts.append(account)
 
     return render_template("dashboard.html", accounts=accounts)
 
@@ -324,6 +385,8 @@ def auth_send_code(account_id: str):
     if _web_auth_manager is None:
         return jsonify({"ok": False, "error": "Auth not available"}), 500
 
+    if _get_instance_callback and _get_instance_callback(account_id):
+        return jsonify({"ok": False, "step": "phone", "error": "请先停止该账号，确认旧连接已释放后重新认证。"}), 409
     data = request.get_json(silent=True) or {}
     phone = data.get("phone", "").strip()
     if not phone:
@@ -620,8 +683,129 @@ def task_download_link(account_id: str):
     if not link:
         return jsonify({"ok": False, "error": "link required"}), 400
 
-    result = _run_async(instance.web_download_link(link))
+    key = request.headers.get("Idempotency-Key")
+    options = {"idempotency_key": key} if key is not None else {}
+    result = _run_async(
+        instance.web_download_link(link, data.get("scope", "auto"), **options)
+    )
     return jsonify(result)
+
+
+@_flask_app.route("/account/<account_id>/tasks/forward_link", methods=["POST"])
+@login_required
+def task_forward_link(account_id: str):
+    instance = _get_instance(account_id)
+    if not instance:
+        return jsonify({"ok": False, "error": "Account not running"}), 404
+    data = request.get_json(silent=True) or {}
+    if not data.get("link") or not data.get("to_chat"):
+        return jsonify({"ok": False, "error": "link and to_chat required"}), 400
+    return jsonify(
+        _run_async(
+            instance.web_link_task(
+                str(data["link"]).strip(),
+                data.get("scope", "auto"),
+                str(data["to_chat"]).strip(),
+                data.get("start_id", 0),
+                data.get("end_id", 0),
+                data.get("filter", ""),
+                **(
+                    {"idempotency_key": request.headers["Idempotency-Key"]}
+                    if "Idempotency-Key" in request.headers
+                    else {}
+                ),
+            )
+        )
+    )
+
+
+@_flask_app.route("/account/<account_id>/tasks/resume_link", methods=["POST"])
+@_flask_app.route("/account/<account_id>/tasks/pause_link", methods=["POST"])
+@login_required
+def task_resume_link(account_id: str):
+    instance = _get_instance(account_id)
+    if not instance:
+        return jsonify({"ok": False, "error": "Account not running"}), 404
+    data = request.get_json(silent=True)
+    value = data.get("task_id") if isinstance(data, dict) else None
+    try:
+        task_id = int(value) if type(value) in (int, str) else 0
+    except ValueError:
+        task_id = 0
+    if not 0 < task_id < 2**63:
+        return jsonify({"ok": False, "error": "task_id required"}), 400
+    if request.path.endswith("/pause_link"):
+        return jsonify(_run_async(instance.web_pause_link_task(task_id)))
+    return jsonify(_run_async(instance.web_resume_link_task(task_id)))
+
+
+@_flask_app.route("/account/<account_id>/tasks/link/<int:task_id>/items")
+@login_required
+def task_link_items(account_id: str, task_id: int):
+    instance = _get_instance(account_id)
+    if not instance:
+        return jsonify({"ok": False, "error": "账号任务服务未启动。"}), 404
+    after = request.args.get("after", "0", type=str)
+    status = request.args.get("status", "")
+    try:
+        cursor = int(after)
+    except ValueError:
+        cursor = -1
+    if not (0 <= cursor < 2**63 and 0 < task_id < 2**63) or (
+        status and status not in ITEM_STATUS_FILTERS
+    ):
+        return jsonify({"ok": False, "error": "消息筛选条件无效。"}), 400
+    page = instance.web_link_task_items(task_id, cursor, status)
+    if page is None:
+        return jsonify({"ok": False, "error": "找不到该链接任务。"}), 404
+    return jsonify({"ok": True, **page})
+
+
+@_flask_app.route("/account/<account_id>/tools/resolve_link", methods=["POST"])
+@login_required
+def tools_resolve_link(account_id: str):
+    instance = _get_instance(account_id)
+    if not instance:
+        return jsonify({"ok": False, "error": "Account not running"}), 404
+    data = request.get_json(silent=True) or {}
+
+    async def inspect_link():
+        from dataclasses import asdict
+
+        from module.telegram_links import (
+            describe_error,
+            resolve_source,
+            selected_messages,
+        )
+
+        try:
+            source = await resolve_source(
+                instance.client, str(data.get("link", "")), data.get("scope", "auto")
+            )
+            messages = (
+                await selected_messages(instance.client, source)
+                if source.scope in ("message", "album")
+                else []
+            )
+            return {
+                "ok": True,
+                "source": asdict(source),
+                "messages": [
+                    {
+                        "id": m.id,
+                        "media": m.media.value if m.media else None,
+                        "size": getattr(getattr(m, m.media.value, None), "file_size", 0)
+                        if m.media
+                        else 0,
+                    }
+                    for m in messages
+                ],
+            }
+        except Exception as exc:
+            code, error = describe_error(exc)
+            return {"ok": False, "error_code": code, "error": error}
+
+    return jsonify(_run_async(inspect_link()))
 
 
 @_flask_app.route("/account/<account_id>/tasks/forward", methods=["POST"])

@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -154,6 +155,10 @@ class TaskNode:
         self.failed_download_task = 0
         self.success_download_task = 0
         self.skip_download_task = 0
+        self.download_reasons: dict = {}
+        self.last_download_reason: str = ""
+        self.last_message_id: Optional[int] = None
+        self.completed_at: Optional[float] = None
         self.last_reply_time = time.time()
         self.last_edit_msg: str = ""
         self.total_download_byte = 0
@@ -164,6 +169,7 @@ class TaskNode:
         self.failed_forward_task: int = 0
         self.skip_forward_task: int = 0
         self.is_running: bool = False
+        self.is_enumerating = False
         self.client = None
         self.upload_success_count: int = 0
         self.is_stop_transmission = False
@@ -191,12 +197,18 @@ class TaskNode:
             return True
         if not self.is_running:
             return False
+        if self.is_enumerating:
+            return False
+        if any(
+            status is UploadStatus.Uploading for status in self.upload_status.values()
+        ):
+            return False
         if self.task_type == TaskType.ListenForward:
             return False
         # Forward-only tasks: completion is signalled by is_stop_transmission
         # (set in forward_message_impl finally block), not download counters.
         if self.task_type == TaskType.Forward:
-            return False
+            return self.total_task > 0 and self.total_task == self.total_download_task
         # Download tasks: finished when all messages have been processed
         return self.total_task == self.total_download_task
 
@@ -428,6 +440,15 @@ class Application:
         self.upload_queue_max_size: int = 0
         self.download_timeout: int = 900
         self.upload_timeout: int = 900
+        self.rpc_timeout = 35.0
+        self.notification_timeout = 10.0
+        self.queue_put_timeout = 30.0
+        self.shutdown_timeout = 30.0
+        self.health_probe_interval = 30.0
+        self.health_failure_timeout = 90.0
+        self.download_stall_timeout = 120.0
+        self.bot_api_proxy = None
+        self.unresponsive_operations = set()
         self.flood_wait_extra: int = 5
         self.forward_max_size: int = 0
 
@@ -612,6 +633,42 @@ class Application:
         self.upload_timeout = get_config(
             _config, "upload_timeout", self.upload_timeout, int
         )
+        for key in (
+            "rpc_timeout",
+            "notification_timeout",
+            "queue_put_timeout",
+            "shutdown_timeout",
+            "health_probe_interval",
+            "health_failure_timeout",
+            "download_stall_timeout",
+        ):
+            value = _config.get(key, getattr(self, key))
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+                or (value == 0 and key != "download_stall_timeout")
+            ):
+                raise ValueError("Invalid positive runtime timeout: " + key)
+            setattr(self, key, float(value))
+        self.bot_api_proxy = _config.get("bot_api_proxy") or None
+        if self.bot_api_proxy:
+            from urllib.parse import urlsplit
+
+            proxy = urlsplit(self.bot_api_proxy)
+            if (
+                proxy.scheme not in {"http", "https", "socks5", "socks5h"}
+                or not proxy.hostname
+            ):
+                raise ValueError("Invalid bot_api_proxy URL")
+            if proxy.scheme.startswith("socks"):
+                import importlib.util
+
+                if importlib.util.find_spec("socksio") is None:
+                    raise ValueError(
+                        "bot_api_proxy requires python-telegram-bot[socks]"
+                    )
         self.flood_wait_extra = get_config(
             _config, "flood_wait_extra", self.flood_wait_extra, int
         )
@@ -662,9 +719,9 @@ class Application:
                     "ids_to_retry"
                 ]
                 for it in self.chat_download_config[self._chat_id].ids_to_retry:
-                    self.chat_download_config[self._chat_id].ids_to_retry_dict[it] = (
-                        True
-                    )
+                    self.chat_download_config[self._chat_id].ids_to_retry_dict[
+                        it
+                    ] = True
 
             self.chat_download_config[self._chat_id].last_read_message_id = _config[
                 "last_read_message_id"
@@ -714,9 +771,9 @@ class Application:
                     "ids_to_retry"
                 ]
                 for it in self.chat_download_config[self._chat_id].ids_to_retry:
-                    self.chat_download_config[self._chat_id].ids_to_retry_dict[it] = (
-                        True
-                    )
+                    self.chat_download_config[self._chat_id].ids_to_retry_dict[
+                        it
+                    ] = True
                 self.app_data.pop("ids_to_retry")
         else:
             if app_data.get("chat"):
@@ -731,9 +788,9 @@ class Application:
                             "ids_to_retry", []
                         )
                         for it in self.chat_download_config[chat_id].ids_to_retry:
-                            self.chat_download_config[chat_id].ids_to_retry_dict[it] = (
-                                True
-                            )
+                            self.chat_download_config[chat_id].ids_to_retry_dict[
+                                it
+                            ] = True
         return True
 
     async def upload_file(
@@ -959,16 +1016,27 @@ class Application:
         self.config["language"] = self.language.name
         self.config["max_download_task"] = self.max_download_task
         self.config["max_concurrent_transmissions"] = self.max_concurrent_transmissions
-        self.config["max_download_concurrent_transmissions"] = (
-            self.max_download_concurrent_transmissions
-        )
-        self.config["max_upload_concurrent_transmissions"] = (
-            self.max_upload_concurrent_transmissions
-        )
+        self.config[
+            "max_download_concurrent_transmissions"
+        ] = self.max_download_concurrent_transmissions
+        self.config[
+            "max_upload_concurrent_transmissions"
+        ] = self.max_upload_concurrent_transmissions
         self.config["max_upload_task"] = self.max_upload_task
         self.config["queue_max_size"] = self.queue_max_size
         self.config["upload_queue_max_size"] = self.upload_queue_max_size
         self.config["download_timeout"] = self.download_timeout
+        for key in (
+            "rpc_timeout",
+            "notification_timeout",
+            "queue_put_timeout",
+            "shutdown_timeout",
+            "health_probe_interval",
+            "health_failure_timeout",
+            "download_stall_timeout",
+            "bot_api_proxy",
+        ):
+            self.config[key] = getattr(self, key)
         self.config["upload_timeout"] = (
             self.upload_timeout or self.cloud_drive_config.upload_timeout
         )

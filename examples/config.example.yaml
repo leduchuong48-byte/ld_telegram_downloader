@@ -1,0 +1,42 @@
+# Empty credentials are intentional. Configure accounts through WebUI.
+api_id: 0
+api_hash: ""
+bot_token: ""
+# Extra Telegram user IDs allowed to use this account's Bot; the owner always has access.
+allowed_user_ids: []
+chat: []
+media_types: [audio, document, photo, video, voice]
+file_formats:
+  audio: [all]
+  document: [all]
+  photo: [all]
+  video: [all]
+  voice: [all]
+file_path_prefix: [chat_title, media_datetime]
+save_path: /app/downloads
+language: EN
+max_download_task: 5
+max_upload_task: 1
+max_concurrent_transmissions: 1
+max_download_concurrent_transmissions: 1
+max_upload_concurrent_transmissions: 1
+queue_max_size: 0
+upload_queue_max_size: 0
+flood_wait_extra: 5
+download_timeout: 900
+upload_timeout: 900
+# Per-stage deadlines in seconds; an unresponsive cancellation quarantines the account.
+rpc_timeout: 35
+notification_timeout: 10
+queue_put_timeout: 30
+shutdown_timeout: 30
+health_probe_interval: 30
+health_failure_timeout: 90
+# Applies after the first byte-progress callback; 0 disables the stall detector.
+download_stall_timeout: 120
+# Explicit Bot API HTTP proxy, separate from the MTProto proxy. No credentials in examples.
+# SOCKS URLs require the optional python-telegram-bot[socks] dependency.
+bot_api_proxy: null
+web_host: 0.0.0.0
+web_port: 5000
+web_login_secret: REPLACE_WITH_A_NEW_LOCAL_PASSWORD
