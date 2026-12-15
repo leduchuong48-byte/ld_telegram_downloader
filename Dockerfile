@@ -35,7 +35,7 @@ COPY scripts/recovery_smoke.py /app/scripts/recovery_smoke.py
 RUN mkdir -p /app/sessions /app/configs /app/downloads /app/temp /app/log \
     && chown -R 1000:1001 /app
 
-LABEL org.opencontainers.image.version="3.7.4-account-recovery" \
+LABEL org.opencontainers.image.version="3.5" \
       org.opencontainers.image.description="Multi-account Telegram media downloader with supervised account recovery and resumable downloads"
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/app

@@ -1,6 +1,6 @@
 services:
   ld_telegram_downloader:
-    image: leduchuong/ld_tg_downloader:3.7.4
+    image: leduchuong/ld_tg_downloader:3.5
     stop_grace_period: 40s
     build:
       context: .

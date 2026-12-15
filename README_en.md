@@ -4,7 +4,7 @@
 
 **Self-Hosted Multi-Account Telegram Media Downloader & Task Orchestrator**
 
-![Version](https://img.shields.io/badge/Version-3.7.4--account--recovery-2aabee?style=flat-square)
+![Version](https://img.shields.io/badge/Version-3.5-2aabee?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square&logo=python&logoColor=white)
 ![Flask](https://img.shields.io/badge/WebUI-Flask-1f2742?style=flat-square&logo=flask&logoColor=white)
 ![Pyrogram](https://img.shields.io/badge/MTProto-Pyrogram-2aabee?style=flat-square)
@@ -21,7 +21,7 @@
 
 ## Introduction
 
-**LD Telegram Downloader** (`3.7.4-account-recovery`) is a self-hosted multi-account Telegram media downloader with a dark-mode Flask WebUI and Telegram Bot controls. It supports standard groups/channels, Forum Topics, channel discussion comments, protected content fallback, resumable partial downloads, and supervised account recovery.
+**LD Telegram Downloader** (`3.5`) is a self-hosted multi-account Telegram media downloader with a dark-mode Flask WebUI and Telegram Bot controls. It supports standard groups/channels, Forum Topics, channel discussion comments, protected content fallback, resumable partial downloads, and supervised account recovery.
 
 > [!NOTE]
 > Designed for desktop WebUI administration paired with on-demand Telegram Bot commands. Accounts can be added and authenticated directly through the WebUI after container startup.

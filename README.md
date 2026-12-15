@@ -4,7 +4,7 @@
 
 **面向自托管场景的多账号 Telegram 媒体下载与任务调度平台**
 
-![Version](https://img.shields.io/badge/Version-3.7.4--account--recovery-2aabee?style=flat-square)
+![Version](https://img.shields.io/badge/Version-3.5-2aabee?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square&logo=python&logoColor=white)
 ![Flask](https://img.shields.io/badge/WebUI-Flask-1f2742?style=flat-square&logo=flask&logoColor=white)
 ![Pyrogram](https://img.shields.io/badge/MTProto-Pyrogram-2aabee?style=flat-square)
@@ -21,7 +21,7 @@
 
 ## 项目介绍
 
-**LD Telegram Downloader** 是一款自托管的多账号 Telegram 媒体下载器（当前发行版本 `3.7.4-account-recovery`），同时提供中文暗色 WebUI 管理面板与 Telegram Bot 控制入口。它适用于需要长期稳定归档普通群/频道、话题群（Forum Topics）、频道评论区（Discussion Comments）及受保护内容媒体的个人或团队用户。
+**LD Telegram Downloader** 是一款自托管的多账号 Telegram 媒体下载器（当前发行版本 `3.5`），同时提供中文暗色 WebUI 管理面板与 Telegram Bot 控制入口。它适用于需要长期稳定归档普通群/频道、话题群（Forum Topics）、频道评论区（Discussion Comments）及受保护内容媒体的个人或团队用户。
 
 > [!NOTE]
 > 本项目主打**桌面端 WebUI 统一管理 + Telegram Bot 随时触发**的组合工作流：容器启动后无需在构建阶段登录，直接通过 WebUI 添加账号与配置 Bot 即可运行。
